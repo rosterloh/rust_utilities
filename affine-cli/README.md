@@ -1,7 +1,7 @@
 # AFFiNE Cli
 
 CLI for the [AFFiNE](https://affine.pro) GraphQL API, REST blob storage, and real-time
-sync endpoint. Supports session-cookie login and personal access tokens.
+sync endpoint. Supports session-cookie login and bearer tokens.
 
 ## Installation
 
@@ -32,20 +32,24 @@ affine-cli auth whoami
 affine-cli auth session
 affine-cli auth sessions
 
-# Personal access tokens (create once, paste into `--token` / AFFINE_API_TOKEN)
-affine-cli auth token create --name "ci"
-affine-cli auth token create --name "ci-limited" --expires-at 2027-01-01T00:00:00Z
-affine-cli auth token list
-affine-cli auth token revoke <id>
+# Native session (refreshable bearer token, saved to config.json — no cookies)
+affine-cli auth login you@example.com --password 'secret' --native
+affine-cli auth magic-link-confirm you@example.com <token-from-email> --native
 ```
 
-You can also authenticate non-interactively:
+You can also authenticate non-interactively with a bearer token:
 
 ```bash
 AFFINE_BASE_URL=https://affine.example.com \
-AFFINE_API_TOKEN=your_access_token \
+AFFINE_API_TOKEN=your_bearer_token \
 affine-cli auth whoami
 ```
+
+Add `--native` to `auth login`/`auth magic-link-confirm` to get a bearer access token
+instead of a cookie session. The access token is short-lived; the CLI stores a refresh
+token alongside it in `config.json` and transparently refreshes the access token before
+it expires on any subsequent command (unless `--token`/`AFFINE_API_TOKEN` is set, which
+always takes precedence). `auth logout` revokes the native session if one is active.
 
 ## Workspaces
 

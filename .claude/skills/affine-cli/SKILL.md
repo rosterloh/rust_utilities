@@ -1,6 +1,6 @@
 ---
 name: affine-cli
-description: Use this skill whenever the user wants to interact with their AFFiNE workspace — listing documents, searching notes, reading or classifying content, checking analytics, publishing, managing roles, trashing docs, uploading/downloading blobs, or managing access tokens. Triggers on phrases like "my AFFiNE docs", "check the wiki", "search my notes", "delete these pages", "what's in my workspace", "publish this page", "show recent docs", "who has access to", "list blobs", "affine-cli", "run affine". Also triggers on any reference to the user's self-hosted AFFiNE instance (`affine.rosterloh.com`) or workspace operations on it.
+description: Use this skill whenever the user wants to interact with their AFFiNE workspace — listing documents, searching notes, reading or classifying content, checking analytics, publishing, managing roles, trashing docs, uploading/downloading blobs, or managing workspace access. Triggers on phrases like "my AFFiNE docs", "check the wiki", "search my notes", "delete these pages", "what's in my workspace", "publish this page", "show recent docs", "who has access to", "list blobs", "affine-cli", "run affine". Also triggers on any reference to the user's self-hosted AFFiNE instance (`affine.rosterloh.com`) or workspace operations on it.
 ---
 
 # AFFiNE CLI
@@ -26,7 +26,7 @@ Each Bash invocation in the harness runs in its own shell, so `AFFINE_CLI=…` d
 The user typically has two env vars set:
 
 - `AFFINE_BASE_URL` — e.g. `https://affine.rosterloh.com`
-- `AFFINE_API_TOKEN` — a personal access token (Bearer auth)
+- `AFFINE_API_TOKEN` — a bearer token (Bearer auth)
 
 With those set, every subcommand just works. Verify with:
 
@@ -88,11 +88,11 @@ The user's primary workspace id is usually available from `workspace list`. When
 
 ### Auth / tokens
 - `auth whoami` / `auth session` / `auth sessions`
-- `auth token list` / `auth token create --name <n> [--expires-at ISO8601]` / `auth token revoke <id>`
 - `auth login <email> --password <pw>` or `--magic-link` then `auth magic-link-confirm`
+- Add `--native` to `auth login`/`auth magic-link-confirm` for a refreshable bearer access token (stored in `config.json`) instead of a cookie session — the CLI auto-refreshes it before it expires on every subsequent command.
 - `auth verify-email send --callback-url <url>` / `auth verify-email confirm <token>`
 - `auth oauth <provider>` — prints the authorize URL
-- `auth logout`
+- `auth logout` — revokes the native session if one is active, otherwise signs out the cookie session
 
 ### Escape hatch
 `$AFFINE_CLI graphql --query <text> [--variables <json>]` or `--query-file <path>`. Use this whenever a feature isn't exposed as a dedicated subcommand: workspace members, invites, comments, Copilot sessions, or the advanced `workspace.search` (Elasticsearch-style) operation. Introspect with:
@@ -320,4 +320,4 @@ Introspect `SearchInput`, `SearchQuery`, `SearchOptions`, `SearchTable` first to
 
 ## Before invoking a destructive command
 
-Always confirm with the user before running `doc trash`, `workspace delete`, `blob delete --permanently`, `blob release`, `auth token revoke`, or `workspace update --public`. Show the list of ids / the exact command first, wait for the green light, then run it.
+Always confirm with the user before running `doc trash`, `workspace delete`, `blob delete --permanently`, `blob release`, or `workspace update --public`. Show the list of ids / the exact command first, wait for the green light, then run it.

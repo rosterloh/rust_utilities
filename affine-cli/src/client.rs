@@ -79,6 +79,7 @@ impl AffineClient {
         email: &str,
         password: Option<&str>,
         callback_url: Option<&str>,
+        native: bool,
     ) -> Result<SignInResponse> {
         let mut payload = serde_json::Map::new();
         payload.insert("email".to_owned(), Value::String(email.to_owned()));
@@ -95,7 +96,7 @@ impl AffineClient {
         }
 
         let response = self
-            .base_request(Method::POST, &self.join_path("/api/auth/sign-in"))?
+            .native_request(Method::POST, &self.join_path("/api/auth/sign-in"), native)?
             .json(&Value::Object(payload))
             .send()
             .await
@@ -389,6 +390,7 @@ impl AffineClient {
         email: &str,
         token: &str,
         callback_url: Option<&str>,
+        native: bool,
     ) -> Result<SignInResponse> {
         let mut payload = serde_json::Map::new();
         payload.insert("email".to_owned(), Value::String(email.to_owned()));
@@ -401,7 +403,11 @@ impl AffineClient {
         }
 
         let response = self
-            .apply_auth(self.base_request(Method::POST, &self.join_path("/api/auth/magic-link"))?)
+            .apply_auth(self.native_request(
+                Method::POST,
+                &self.join_path("/api/auth/magic-link"),
+                native,
+            )?)
             .json(&Value::Object(payload))
             .send()
             .await
@@ -419,6 +425,79 @@ impl AffineClient {
         merge_set_cookie_headers(&mut cookies, &headers)?;
 
         Ok(SignInResponse { body, cookies })
+    }
+
+    /// Exchange a one-time `exchangeCode` (from a native sign-in/magic-link response)
+    /// for a bearer access/refresh token pair via `/api/auth/session/exchange`.
+    ///
+    /// The server's request schema is `.strict()` and requires `installationId` (a
+    /// UUID) and `platform` (one of `ios`/`android`/`electron`) even though this is a
+    /// CLI, not a mobile/desktop app — `electron` is the closest fit for a desktop
+    /// client, and a fresh random UUID is fine since it's just session/device
+    /// bookkeeping metadata, not a security-relevant identifier.
+    pub async fn exchange_session(&self, code: &str) -> Result<Value> {
+        self.native_session_call(
+            "/api/auth/session/exchange",
+            json!({
+                "code": code,
+                "installationId": uuid::Uuid::new_v4().to_string(),
+                "platform": "electron",
+                "deviceName": "affine-cli",
+            }),
+        )
+        .await
+    }
+
+    /// Exchange a refresh token for a new access/refresh token pair via
+    /// `/api/auth/session/refresh`.
+    pub async fn refresh_session(&self, refresh_token: &str) -> Result<Value> {
+        self.native_session_call(
+            "/api/auth/session/refresh",
+            json!({ "refreshToken": refresh_token }),
+        )
+        .await
+    }
+
+    /// Revoke a native session via `/api/auth/session/revoke`.
+    pub async fn revoke_session(&self, refresh_token: &str) -> Result<Value> {
+        self.native_session_call(
+            "/api/auth/session/revoke",
+            json!({ "refreshToken": refresh_token }),
+        )
+        .await
+    }
+
+    async fn native_session_call(&self, path: &str, payload: Value) -> Result<Value> {
+        let response = self
+            .native_request(Method::POST, &self.join_path(path), true)?
+            .json(&payload)
+            .send()
+            .await
+            .with_context(|| format!("failed to call {path}"))?;
+
+        let status = response.status();
+        let body = response
+            .json::<Value>()
+            .await
+            .with_context(|| format!("failed to decode response from {path}"))?;
+
+        if !status.is_success() {
+            return Err(http_json_error(status, &body));
+        }
+
+        Ok(body)
+    }
+
+    /// Like [`Self::base_request`], but optionally tags the request as coming from a
+    /// "native" client (`x-affine-client-kind: native`). The server only issues bearer
+    /// access/refresh tokens (session exchange/refresh/revoke) for requests carrying
+    /// this header.
+    fn native_request(&self, method: Method, url: &str, native: bool) -> Result<reqwest::RequestBuilder> {
+        let mut request = self.base_request(method, url)?;
+        if native {
+            request = request.header("x-affine-client-kind", "native");
+        }
+        Ok(request)
     }
 
     fn base_request(&self, method: Method, url: &str) -> Result<reqwest::RequestBuilder> {

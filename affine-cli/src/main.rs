@@ -111,9 +111,6 @@ enum AuthCommand {
     VerifyEmail(VerifyEmailCommand),
     /// Build an OAuth authorization URL for a given provider (google, github, ...).
     Oauth(OauthArgs),
-    /// Manage personal access tokens.
-    #[command(subcommand)]
-    Token(TokenCommand),
 }
 
 #[derive(Args, Debug)]
@@ -126,6 +123,10 @@ struct LoginArgs {
     magic_link: bool,
     #[arg(long)]
     callback_url: Option<String>,
+    /// Request a refreshable bearer access token (via the native session-exchange
+    /// flow) instead of a cookie session.
+    #[arg(long)]
+    native: bool,
 }
 
 #[derive(Args, Debug)]
@@ -134,6 +135,10 @@ struct MagicLinkConfirmArgs {
     token: String,
     #[arg(long)]
     callback_url: Option<String>,
+    /// Request a refreshable bearer access token (via the native session-exchange
+    /// flow) instead of a cookie session.
+    #[arg(long)]
+    native: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -153,22 +158,6 @@ struct OauthArgs {
     /// Where the provider should redirect after approval.
     #[arg(long)]
     callback_url: Option<String>,
-}
-
-#[derive(Subcommand, Debug)]
-enum TokenCommand {
-    /// Generate a new personal access token.
-    Create {
-        #[arg(long)]
-        name: String,
-        /// ISO-8601 expiry (e.g. `2027-01-01T00:00:00Z`).
-        #[arg(long)]
-        expires_at: Option<String>,
-    },
-    /// List tokens belonging to the current user (metadata only).
-    List,
-    /// Revoke a token by its id.
-    Revoke { id: String },
 }
 
 #[derive(Args, Debug)]
@@ -481,23 +470,23 @@ async fn run() -> Result<()> {
             handle_auth(command, &cli_context, &config_path, &mut config).await
         }
         Command::Graphql(command) => {
-            let client = build_client(&cli_context, &config)?;
+            let client = build_client(&cli_context, &config_path, &mut config).await?;
             handle_graphql(command, &client).await
         }
         Command::Workspace(command) => {
-            let client = build_client(&cli_context, &config)?;
+            let client = build_client(&cli_context, &config_path, &mut config).await?;
             handle_workspace(command, &client).await
         }
         Command::Doc(command) => {
-            let client = build_client(&cli_context, &config)?;
+            let client = build_client(&cli_context, &config_path, &mut config).await?;
             handle_doc(command, &client).await
         }
         Command::Blob(command) => {
-            let client = build_client(&cli_context, &config)?;
+            let client = build_client(&cli_context, &config_path, &mut config).await?;
             handle_blob(command, &client).await
         }
         Command::Tag(command) => {
-            let client = build_client(&cli_context, &config)?;
+            let client = build_client(&cli_context, &config_path, &mut config).await?;
             handle_tag(command, &client).await
         }
     }
@@ -552,6 +541,9 @@ fn handle_config(
         })),
         ConfigCommand::ClearSession => {
             config.cookies.clear();
+            config.access_token = None;
+            config.refresh_token = None;
+            config.access_token_expires_at = None;
             config.save(config_path)?;
             print_json_pretty(&json!({
                 "cleared": true,
@@ -577,7 +569,7 @@ async fn handle_auth(
                 // Send-only: the server e-mails the user an OTP. They must then call
                 // `auth magic-link-confirm`.
                 client
-                    .sign_in(&args.email, None, args.callback_url.as_deref())
+                    .sign_in(&args.email, None, args.callback_url.as_deref(), args.native)
                     .await?
             } else if args.password.is_some() {
                 client
@@ -585,6 +577,7 @@ async fn handle_auth(
                         &args.email,
                         args.password.as_deref(),
                         args.callback_url.as_deref(),
+                        args.native,
                     )
                     .await?
             } else {
@@ -593,14 +586,17 @@ async fn handle_auth(
                 );
             };
 
-            config.server = Some(server);
+            config.server = Some(server.clone());
             if !response.cookies.is_empty() {
-                config.cookies = response.cookies;
+                config.cookies = response.cookies.clone();
             }
+            let native_established =
+                establish_native_session(&client, config, args.native, &response.body).await?;
             config.save(config_path)?;
 
             print_json_pretty(&json!({
                 "savedConfig": config_path.display().to_string(),
+                "native": native_established,
                 "response": response.body,
             }))
         }
@@ -611,14 +607,24 @@ async fn handle_auth(
                 AuthState::Cookies(cookies) => cookies.clone(),
                 _ => config.cookies.clone(),
             };
+            let existing_refresh_token = config.refresh_token.clone();
 
-            if existing_cookies.is_empty() && !matches!(auth, AuthState::Bearer(_)) {
+            if existing_cookies.is_empty()
+                && existing_refresh_token.is_none()
+                && !matches!(auth, AuthState::Bearer(_))
+            {
                 bail!("no saved session found; sign in first or pass --token");
             }
 
             let client = AffineClient::new(server, cli.client_version.clone(), auth)?;
-            let cookies = client.sign_out(&existing_cookies).await?;
-            config.cookies = cookies;
+            if let Some(refresh_token) = existing_refresh_token {
+                client.revoke_session(&refresh_token).await?;
+                config.access_token = None;
+                config.refresh_token = None;
+                config.access_token_expires_at = None;
+            } else {
+                config.cookies = client.sign_out(&existing_cookies).await?;
+            }
             config.save(config_path)?;
 
             print_json_pretty(&json!({
@@ -627,19 +633,19 @@ async fn handle_auth(
             }))
         }
         AuthCommand::Whoami => {
-            let client = build_client(cli, config)?;
+            let client = build_client(cli, config_path, config).await?;
             let data = client
                 .graphql(queries::CURRENT_USER_QUERY, Some("getCurrentUser"), json!({}))
                 .await?;
             print_json_pretty(&data)
         }
         AuthCommand::Session => {
-            let client = build_client(cli, config)?;
+            let client = build_client(cli, config_path, config).await?;
             let data = client.rest_json(Method::GET, "/api/auth/session", None).await?;
             print_json_pretty(&data)
         }
         AuthCommand::Sessions => {
-            let client = build_client(cli, config)?;
+            let client = build_client(cli, config_path, config).await?;
             let data = client.rest_json(Method::GET, "/api/auth/sessions", None).await?;
             print_json_pretty(&data)
         }
@@ -648,23 +654,31 @@ async fn handle_auth(
             let client =
                 AffineClient::new(server.clone(), cli.client_version.clone(), AuthState::None)?;
             let response = client
-                .magic_link(&args.email, &args.token, args.callback_url.as_deref())
+                .magic_link(
+                    &args.email,
+                    &args.token,
+                    args.callback_url.as_deref(),
+                    args.native,
+                )
                 .await?;
 
             config.server = Some(server);
             if !response.cookies.is_empty() {
-                config.cookies = response.cookies;
+                config.cookies = response.cookies.clone();
             }
+            let native_established =
+                establish_native_session(&client, config, args.native, &response.body).await?;
             config.save(config_path)?;
 
             print_json_pretty(&json!({
                 "savedConfig": config_path.display().to_string(),
+                "native": native_established,
                 "response": response.body,
             }))
         }
         AuthCommand::VerifyEmail(sub) => match sub {
             VerifyEmailCommand::Send { callback_url } => {
-                let client = build_client(cli, config)?;
+                let client = build_client(cli, config_path, config).await?;
                 let data = client
                     .graphql(
                         queries::SEND_VERIFY_EMAIL_QUERY,
@@ -675,7 +689,7 @@ async fn handle_auth(
                 print_json_pretty(&data)
             }
             VerifyEmailCommand::Confirm { token } => {
-                let client = build_client(cli, config)?;
+                let client = build_client(cli, config_path, config).await?;
                 let data = client
                     .graphql(
                         queries::VERIFY_EMAIL_QUERY,
@@ -700,52 +714,6 @@ async fn handle_auth(
                 "authorize_url": url,
                 "callback_path": "/api/oauth/callback",
             }))
-        }
-        AuthCommand::Token(sub) => handle_token_command(sub, cli, config).await,
-    }
-}
-
-async fn handle_token_command(
-    command: TokenCommand,
-    cli: &CliContext,
-    config: &ConfigFile,
-) -> Result<()> {
-    let client = build_client(cli, config)?;
-    match command {
-        TokenCommand::Create { name, expires_at } => {
-            let mut input = Map::new();
-            input.insert("name".to_owned(), Value::String(name));
-            if let Some(expires_at) = expires_at {
-                input.insert("expiresAt".to_owned(), Value::String(expires_at));
-            }
-            let data = client
-                .graphql(
-                    queries::GENERATE_ACCESS_TOKEN_QUERY,
-                    Some("generateUserAccessToken"),
-                    json!({ "input": input }),
-                )
-                .await?;
-            print_json_pretty(&data)
-        }
-        TokenCommand::List => {
-            let data = client
-                .graphql(
-                    queries::LIST_ACCESS_TOKENS_QUERY,
-                    Some("listAccessTokens"),
-                    json!({}),
-                )
-                .await?;
-            print_json_pretty(&data)
-        }
-        TokenCommand::Revoke { id } => {
-            let data = client
-                .graphql(
-                    queries::REVOKE_ACCESS_TOKEN_QUERY,
-                    Some("revokeUserAccessToken"),
-                    json!({ "id": id }),
-                )
-                .await?;
-            print_json_pretty(&data)
         }
     }
 }
@@ -1613,7 +1581,15 @@ async fn upload_multipart(
     }))
 }
 
-fn build_client(cli: &CliContext, config: &ConfigFile) -> Result<AffineClient> {
+async fn build_client(
+    cli: &CliContext,
+    config_path: &Path,
+    config: &mut ConfigFile,
+) -> Result<AffineClient> {
+    if ensure_fresh_native_session(cli, config).await? {
+        config.save(config_path)?;
+    }
+
     let server = resolve_server(cli.server.as_deref(), config.server.as_deref())?;
     let auth = resolved_auth(cli, config);
     if matches!(auth, AuthState::None) {
@@ -1623,9 +1599,89 @@ fn build_client(cli: &CliContext, config: &ConfigFile) -> Result<AffineClient> {
     AffineClient::new(server, cli.client_version.clone(), auth)
 }
 
+/// After a native-session login, trade the response's one-time `exchangeCode` for a
+/// bearer access/refresh token pair and store it in `config`. No-op unless `--native`
+/// was passed and the server actually returned an `exchangeCode` (only native-tagged
+/// sign-in/magic-link requests get one).
+async fn establish_native_session(
+    client: &AffineClient,
+    config: &mut ConfigFile,
+    native: bool,
+    response_body: &Value,
+) -> Result<bool> {
+    if !native {
+        return Ok(false);
+    }
+    let Some(code) = response_body.get("exchangeCode").and_then(Value::as_str) else {
+        return Ok(false);
+    };
+
+    let token_pair = client.exchange_session(code).await?;
+    apply_token_pair(config, &token_pair)?;
+    Ok(true)
+}
+
+/// Refresh the stored native access token if it's missing or about to expire.
+/// Returns `true` if `config` was updated (caller should persist it). A `--token`
+/// override always takes precedence, so refreshing is skipped in that case.
+async fn ensure_fresh_native_session(cli: &CliContext, config: &mut ConfigFile) -> Result<bool> {
+    if cli.token.is_some() {
+        return Ok(false);
+    }
+    let Some(refresh_token) = config.refresh_token.clone() else {
+        return Ok(false);
+    };
+
+    const EXPIRY_BUFFER_SECS: u64 = 30;
+    let still_fresh = config
+        .access_token
+        .is_some()
+        .then(|| config.access_token_expires_at.unwrap_or(0))
+        .is_some_and(|expires_at| expires_at > now_unix() + EXPIRY_BUFFER_SECS);
+    if still_fresh {
+        return Ok(false);
+    }
+
+    let server = resolve_server(cli.server.as_deref(), config.server.as_deref())?;
+    let client = AffineClient::new(server, cli.client_version.clone(), AuthState::None)?;
+    let token_pair = client.refresh_session(&refresh_token).await?;
+    apply_token_pair(config, &token_pair)?;
+    Ok(true)
+}
+
+fn apply_token_pair(config: &mut ConfigFile, token_pair: &Value) -> Result<()> {
+    let access_token = token_pair
+        .get("accessToken")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("session response missing accessToken"))?;
+    let refresh_token = token_pair
+        .get("refreshToken")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("session response missing refreshToken"))?;
+    let expires_in = token_pair
+        .get("expiresIn")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| anyhow!("session response missing expiresIn"))?;
+
+    config.access_token = Some(access_token.to_owned());
+    config.refresh_token = Some(refresh_token.to_owned());
+    config.access_token_expires_at = Some(now_unix() + expires_in);
+    config.cookies.clear();
+    Ok(())
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 fn resolved_auth(cli: &CliContext, config: &ConfigFile) -> AuthState {
     if let Some(token) = &cli.token {
         AuthState::Bearer(token.clone())
+    } else if let Some(access_token) = &config.access_token {
+        AuthState::Bearer(access_token.clone())
     } else if !config.cookies.is_empty() {
         AuthState::Cookies(config.cookies.clone())
     } else {

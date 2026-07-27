@@ -434,37 +434,6 @@ mutation releaseDeletedBlobs($workspaceId: String!) {
 }
 "#;
 
-pub const GENERATE_ACCESS_TOKEN_QUERY: &str = r#"
-mutation generateUserAccessToken($input: GenerateAccessTokenInput!) {
-  generateUserAccessToken(input: $input) {
-    id
-    name
-    token
-    createdAt
-    expiresAt
-  }
-}
-"#;
-
-pub const REVOKE_ACCESS_TOKEN_QUERY: &str = r#"
-mutation revokeUserAccessToken($id: String!) {
-  revokeUserAccessToken(id: $id)
-}
-"#;
-
-pub const LIST_ACCESS_TOKENS_QUERY: &str = r#"
-query listAccessTokens {
-  currentUser {
-    revealedAccessTokens {
-      id
-      name
-      createdAt
-      expiresAt
-    }
-  }
-}
-"#;
-
 pub const SEND_VERIFY_EMAIL_QUERY: &str = r#"
 mutation sendVerifyEmail($callbackUrl: String!) {
   sendVerifyEmail(callbackUrl: $callbackUrl)

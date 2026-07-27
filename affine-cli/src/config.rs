@@ -10,6 +10,14 @@ pub struct ConfigFile {
     pub server: Option<String>,
     #[serde(default)]
     pub cookies: BTreeMap<String, String>,
+    /// Bearer access token from the native session-exchange login flow.
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// Unix timestamp (seconds) at which `access_token` expires.
+    #[serde(default)]
+    pub access_token_expires_at: Option<u64>,
 }
 
 impl ConfigFile {
