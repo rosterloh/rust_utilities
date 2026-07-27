@@ -17,7 +17,7 @@ name = "avahi-scan"
 path = "src/main.rs"
 
 [dependencies]
-clap = {version = "4.5", features = ["derive"]}
+clap = {version = "4.6", features = ["derive"]}
 env_logger = "0.11"
 log = "0.4"
-zeroconf = "0.17"
+zeroconf = "0.18"
