@@ -53,6 +53,10 @@ impl ConfigFile {
             (None, _) => true,
         }
     }
+
+    pub fn clone_and_save(&self, path: &Path) -> Result<()> {
+        self.save(path)
+    }
 }
 
 pub fn default_config_path() -> Result<PathBuf> {
