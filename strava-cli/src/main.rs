@@ -61,6 +61,9 @@ enum ActivityCommand {
         per_page: u32,
         #[arg(long, default_value_t = 1)]
         page: u32,
+        /// Print the raw activities JSON array instead of a table.
+        #[arg(long)]
+        json: bool,
     },
     /// Show one activity as pretty-printed JSON.
     Show { id: u64 },
@@ -117,8 +120,9 @@ async fn main() -> Result<()> {
             before,
             per_page,
             page,
+            json,
         }) => {
-            activity_list(&mut strava, &config_path, after, before, per_page, page).await?
+            activity_list(&mut strava, &config_path, after, before, per_page, page, json).await?
         }
         Command::Activity(ActivityCommand::Show { id }) => {
             activity_show(&mut strava, &config_path, id).await?
@@ -233,12 +237,18 @@ async fn activity_list(
     before: Option<String>,
     per_page: u32,
     page: u32,
+    json: bool,
 ) -> Result<()> {
     let after = after.map(|value| parse_date_flag(&value)).transpose()?;
     let before = before.map(|value| parse_date_flag(&value)).transpose()?;
 
     let activities = strava.list_activities(after, before, per_page, page).await?;
     strava.config().save(config_path)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&activities)?);
+        return Ok(());
+    }
 
     let items = activities.as_array().cloned().unwrap_or_default();
     println!("{:<12} {:<24} {:<10} {:<20} {:>10} {:>12}", "ID", "NAME", "TYPE", "START DATE", "DIST(m)", "MOVING(s)");
