@@ -125,18 +125,22 @@ impl StravaClient {
         self.ensure_fresh_token().await?;
         let token = self.bearer_token()?;
 
-        let mut url = format!("{API_BASE}/athlete/activities?per_page={}&page={}", per_page, page);
+        let mut query = vec![
+            ("per_page".to_string(), per_page.to_string()),
+            ("page".to_string(), page.to_string()),
+        ];
         if let Some(after) = after {
-            url.push_str(&format!("&after={}", after));
+            query.push(("after".to_string(), after.to_string()));
         }
         if let Some(before) = before {
-            url.push_str(&format!("&before={}", before));
+            query.push(("before".to_string(), before.to_string()));
         }
 
         let resp = self
             .http
-            .get(url)
+            .get(format!("{API_BASE}/athlete/activities"))
             .bearer_auth(token)
+            .query(&query)
             .send()
             .await
             .context("failed to reach Strava activities endpoint")?;
