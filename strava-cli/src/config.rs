@@ -1,0 +1,109 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfigFile {
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    /// Unix timestamp (seconds) at which `access_token` expires.
+    #[serde(default)]
+    pub access_token_expires_at: Option<u64>,
+}
+
+impl ConfigFile {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("failed to read config from {}", path.display()))?;
+        let config = serde_json::from_str(&contents)
+            .with_context(|| format!("failed to parse config from {}", path.display()))?;
+        Ok(config)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create config directory {}", parent.display())
+            })?;
+        }
+
+        let json = serde_json::to_string_pretty(self)?;
+        fs::write(path, json)
+            .with_context(|| format!("failed to write config to {}", path.display()))?;
+        Ok(())
+    }
+
+    /// True if there is no access token, or it has already expired.
+    pub fn needs_refresh(&self, now: u64) -> bool {
+        match (&self.access_token, self.access_token_expires_at) {
+            (Some(_), Some(expires_at)) => now >= expires_at,
+            (Some(_), None) => false,
+            (None, _) => true,
+        }
+    }
+}
+
+pub fn default_config_path() -> Result<PathBuf> {
+    if let Some(config_dir) = dirs::config_dir() {
+        return Ok(config_dir.join("strava-cli").join("config.json"));
+    }
+
+    anyhow::bail!("unable to determine a config directory; pass --config explicitly")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ConfigFile;
+
+    #[test]
+    fn round_trips_through_json() {
+        let config = ConfigFile {
+            client_id: Some("123".into()),
+            client_secret: Some("secret".into()),
+            access_token: Some("token".into()),
+            refresh_token: Some("refresh".into()),
+            access_token_expires_at: Some(1_700_000_000),
+        };
+        let json = serde_json::to_string(&config).expect("should serialize");
+        let round_tripped: ConfigFile = serde_json::from_str(&json).expect("should deserialize");
+        assert_eq!(config, round_tripped);
+    }
+
+    #[test]
+    fn needs_refresh_when_no_token() {
+        let config = ConfigFile::default();
+        assert!(config.needs_refresh(1_700_000_000));
+    }
+
+    #[test]
+    fn needs_refresh_when_expired() {
+        let config = ConfigFile {
+            access_token: Some("token".into()),
+            access_token_expires_at: Some(1_000),
+            ..ConfigFile::default()
+        };
+        assert!(config.needs_refresh(2_000));
+    }
+
+    #[test]
+    fn does_not_need_refresh_when_valid() {
+        let config = ConfigFile {
+            access_token: Some("token".into()),
+            access_token_expires_at: Some(2_000),
+            ..ConfigFile::default()
+        };
+        assert!(!config.needs_refresh(1_000));
+    }
+}

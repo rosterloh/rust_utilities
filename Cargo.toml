@@ -4,6 +4,7 @@ members = [
     "api-reader",
     "avahi-scan",
     "colcat",
+    "strava-cli",
 ]
 resolver = "3"
 
