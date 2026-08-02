@@ -81,6 +81,17 @@ async fn main() -> Result<()> {
     };
     let config = ConfigFile::load(&config_path)?;
 
+    // `auth status`/`auth logout` only touch the local config file, so they shouldn't
+    // require API credentials to be resolvable.
+    if matches!(cli.command, Command::Auth(AuthCommand::Status)) {
+        auth_status(&config);
+        return Ok(());
+    }
+    if matches!(cli.command, Command::Auth(AuthCommand::Logout)) {
+        auth_logout(&config, &config_path)?;
+        return Ok(());
+    }
+
     let client_id = cli
         .client_id
         .or_else(|| config.client_id.clone())
@@ -98,8 +109,9 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Auth(AuthCommand::Login) => auth_login(&mut strava, &config_path).await?,
-        Command::Auth(AuthCommand::Status) => auth_status(&strava),
-        Command::Auth(AuthCommand::Logout) => auth_logout(&mut strava, &config_path)?,
+        Command::Auth(AuthCommand::Status) | Command::Auth(AuthCommand::Logout) => {
+            unreachable!("handled above before credentials were resolved")
+        }
         Command::Activity(ActivityCommand::List {
             after,
             before,
@@ -129,7 +141,7 @@ async fn auth_login(strava: &mut StravaClient, config_path: &std::path::Path) ->
 
     let code = wait_for_oauth_callback()?;
     strava.exchange_code(&code).await?;
-    strava.config().clone_and_save(config_path)?;
+    strava.config().save(config_path)?;
 
     println!("Logged in to Strava.");
     Ok(())
@@ -161,19 +173,20 @@ fn wait_for_oauth_callback() -> Result<String> {
     Ok(code)
 }
 
-fn auth_status(strava: &StravaClient) {
-    match (&strava.config().access_token, strava.config().access_token_expires_at) {
+fn auth_status(config: &ConfigFile) {
+    match (&config.access_token, config.access_token_expires_at) {
         (Some(_), Some(expires_at)) => println!("Logged in. Token expires at unix time {expires_at}."),
         (Some(_), None) => println!("Logged in. Token has no known expiry."),
         (None, _) => println!("Not logged in. Run `strava-cli auth login`."),
     }
 }
 
-fn auth_logout(strava: &mut StravaClient, config_path: &std::path::Path) -> Result<()> {
-    let mut config = strava.config().clone();
+fn auth_logout(config: &ConfigFile, config_path: &std::path::Path) -> Result<()> {
+    let mut config = config.clone();
     config.access_token = None;
     config.refresh_token = None;
     config.access_token_expires_at = None;
+    config.client_secret = None;
     config.save(config_path)?;
     println!("Logged out.");
     Ok(())
@@ -225,7 +238,7 @@ async fn activity_list(
     let before = before.map(|value| parse_date_flag(&value)).transpose()?;
 
     let activities = strava.list_activities(after, before, per_page, page).await?;
-    strava.config().clone_and_save(config_path)?;
+    strava.config().save(config_path)?;
 
     let items = activities.as_array().cloned().unwrap_or_default();
     println!("{:<12} {:<24} {:<10} {:<20} {:>10} {:>12}", "ID", "NAME", "TYPE", "START DATE", "DIST(m)", "MOVING(s)");
@@ -245,7 +258,7 @@ async fn activity_list(
 
 async fn activity_show(strava: &mut StravaClient, config_path: &std::path::Path, id: u64) -> Result<()> {
     let activity = strava.get_activity(id).await?;
-    strava.config().clone_and_save(config_path)?;
+    strava.config().save(config_path)?;
     println!("{}", serde_json::to_string_pretty(&activity)?);
     Ok(())
 }
@@ -257,7 +270,7 @@ async fn activity_export(
     output: Option<PathBuf>,
 ) -> Result<()> {
     let activity = strava.get_activity(id).await?;
-    strava.config().clone_and_save(config_path)?;
+    strava.config().save(config_path)?;
     let json = serde_json::to_string_pretty(&activity)?;
 
     match output {
@@ -269,4 +282,24 @@ async fn activity_export(
         None => println!("{json}"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chrono_free_parse_ymd;
+
+    #[test]
+    fn parses_normal_date() {
+        assert_eq!(chrono_free_parse_ymd("2024-06-15").unwrap(), 1_718_409_600);
+    }
+
+    #[test]
+    fn parses_leap_year_feb_29() {
+        assert_eq!(chrono_free_parse_ymd("2024-02-29").unwrap(), 1_709_164_800);
+    }
+
+    #[test]
+    fn parses_century_boundary() {
+        assert_eq!(chrono_free_parse_ymd("2000-01-01").unwrap(), 946_684_800);
+    }
 }

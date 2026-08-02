@@ -42,20 +42,23 @@ impl ConfigFile {
         let json = serde_json::to_string_pretty(self)?;
         fs::write(path, json)
             .with_context(|| format!("failed to write config to {}", path.display()))?;
+
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to set permissions on {}", path.display()))?;
+        }
+
         Ok(())
     }
 
-    /// True if there is no access token, or it has already expired.
+    /// True if there is no access token, or it is within 60s of expiring (or already expired).
     pub fn needs_refresh(&self, now: u64) -> bool {
         match (&self.access_token, self.access_token_expires_at) {
-            (Some(_), Some(expires_at)) => now >= expires_at,
+            (Some(_), Some(expires_at)) => now + 60 >= expires_at,
             (Some(_), None) => false,
             (None, _) => true,
         }
-    }
-
-    pub fn clone_and_save(&self, path: &Path) -> Result<()> {
-        self.save(path)
     }
 }
 
@@ -109,5 +112,44 @@ mod tests {
             ..ConfigFile::default()
         };
         assert!(!config.needs_refresh(1_000));
+    }
+
+    #[test]
+    fn needs_refresh_within_skew_buffer() {
+        let config = ConfigFile {
+            access_token: Some("token".into()),
+            access_token_expires_at: Some(2_000),
+            ..ConfigFile::default()
+        };
+        // 1_950 + 60 >= 2_000, so this should already report needing a refresh.
+        assert!(config.needs_refresh(1_950));
+    }
+
+    #[test]
+    fn save_then_load_round_trips_through_disk() {
+        let path = std::env::temp_dir().join("strava-cli-test-save-load.json");
+        let _ = std::fs::remove_file(&path);
+
+        let config = ConfigFile {
+            client_id: Some("123".into()),
+            client_secret: Some("secret".into()),
+            access_token: Some("token".into()),
+            refresh_token: Some("refresh".into()),
+            access_token_expires_at: Some(1_700_000_000),
+        };
+        config.save(&path).expect("should save");
+        let loaded = ConfigFile::load(&path).expect("should load");
+        assert_eq!(config, loaded);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_missing_file_returns_default() {
+        let path = std::env::temp_dir().join("strava-cli-test-missing.json");
+        let _ = std::fs::remove_file(&path);
+
+        let loaded = ConfigFile::load(&path).expect("should load default");
+        assert_eq!(loaded, ConfigFile::default());
     }
 }
