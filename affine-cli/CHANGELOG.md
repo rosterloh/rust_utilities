@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.4.1] — 2026-12-06
+
+### Fixed
+- Large documents: inserting, reading and replacing were quadratic in the block count
+  (5000 paragraphs took ~15 s). A 5000-block insert, read and clear now takes ~0.3 s.
+- A dropped sync connection (for example one update over the server's
+  `maxHttpBufferSize`) now fails at once with `sync_disconnected` (or
+  `write_ack_uncertain` for a push) instead of waiting out the 30 s ack timeout.
+
+### Changed
+- Error codes come from AFFiNE's error name and the HTTP status, not from matching
+  message text. GraphQL and REST failures now carry `not_found`, `permission_denied`,
+  `auth_required`, `rate_limited` (retryable), `upstream_unavailable` or
+  `graphql_error` instead of a generic `error`.
+- New codes: `graphql_error`, `rate_limited`, `sync_disconnected`, `sync_error`,
+  `sync_not_joined`, `comment_update_failed`, `comment_delete_failed`,
+  `comment_resolve_failed`, `notification_read_failed`, `settings_update_failed`.
+- `block update --type`, `folder link <kind>` and `property create --type` reject
+  unknown values at parse time with the list of valid ones.
+- Internal: removed the only `unsafe` block, typed node kinds, block types, view
+  modes and the sync protocol, and clippy idiom fixes.
+
 ## [0.4.0] — 2026-12-06
 
 ### Added

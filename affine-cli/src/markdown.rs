@@ -10,6 +10,7 @@
 //! represent, so callers know when a round trip is lossy.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use serde::Serialize;
@@ -591,7 +592,7 @@ impl<'a, T: ReadTxn> Renderer<'a, T> {
         let mut out = String::new();
         for d in deltas {
             if let Some(latex) = d.attr("latex").and_then(Value::as_str) {
-                out.push_str(&format!("${latex}$"));
+                let _ = write!(out, "${latex}$");
                 continue;
             }
             if let Some(page) = d
@@ -604,7 +605,7 @@ impl<'a, T: ReadTxn> Renderer<'a, T> {
                     .get(page)
                     .cloned()
                     .unwrap_or_else(|| page.to_owned());
-                out.push_str(&format!("[{}]({LINKED_PAGE_SCHEME}{page})", escape(&title)));
+                let _ = write!(out, "[{}]({LINKED_PAGE_SCHEME}{page})", escape(&title));
                 continue;
             }
             let mut s = if d.flag("code") {
@@ -683,7 +684,7 @@ impl<'a, T: ReadTxn> Renderer<'a, T> {
                         .join("\n"),
                     _ => escape_line_start(text),
                 };
-                self.out.push_str(&format!("{indent}{line}\n\n"));
+                let _ = write!(self.out, "{indent}{line}\n\n");
                 self.children(&b, depth + 1);
             }
             "affine:list" => {
@@ -703,7 +704,7 @@ impl<'a, T: ReadTxn> Renderer<'a, T> {
                     }
                     _ => "-".into(),
                 };
-                self.out.push_str(&format!("{indent}{marker} {text}\n"));
+                let _ = writeln!(self.out, "{indent}{marker} {text}");
                 self.children(&b, depth + 1);
             }
             "affine:code" => {
@@ -714,11 +715,14 @@ impl<'a, T: ReadTxn> Renderer<'a, T> {
                     .map(|d| ydoc::deltas_to_string(&d))
                     .unwrap_or_default();
                 let fence = if text.contains("```") { "````" } else { "```" };
-                self.out.push_str(&format!(
+                let _ = write!(
+                    self.out,
                     "{indent}{fence}{lang}\n{text}\n{indent}{fence}\n\n"
-                ));
+                );
             }
-            "affine:divider" => self.out.push_str(&format!("{indent}---\n\n")),
+            "affine:divider" => {
+                let _ = write!(self.out, "{indent}---\n\n");
+            }
             "affine:callout" => {
                 let icon = ydoc::get_str(self.txn, &b, "prop:icon.unicode");
                 let mut lines = vec![format!("[!{}]", alert_kind(icon.as_deref()))];
@@ -733,7 +737,7 @@ impl<'a, T: ReadTxn> Renderer<'a, T> {
                     .map(|l| format!("{indent}> {l}"))
                     .collect::<Vec<_>>()
                     .join("\n");
-                self.out.push_str(&format!("{body}\n\n"));
+                let _ = write!(self.out, "{body}\n\n");
             }
             "affine:table" => {
                 let data = database::read_table(self.txn, &b);
@@ -775,8 +779,7 @@ impl<'a, T: ReadTxn> Renderer<'a, T> {
                     grid.push(cols.iter().map(|c| cell_md(&r["cells"][&c.name])).collect());
                 }
                 if !title.is_empty() {
-                    self.out
-                        .push_str(&format!("{indent}**{}**\n\n", escape(&title)));
+                    let _ = write!(self.out, "{indent}**{}**\n\n", escape(&title));
                 }
                 self.warn("Database blocks were exported as static tables (views and column types are not kept).".into());
                 self.out.push_str(&table_md(&grid, &indent));
@@ -792,8 +795,7 @@ impl<'a, T: ReadTxn> Renderer<'a, T> {
                     .or_else(|| ydoc::get_str(self.txn, &b, "prop:title"))
                     .filter(|c| !c.is_empty())
                     .unwrap_or_else(|| url.clone());
-                self.out
-                    .push_str(&format!("{indent}[{}]({url})\n\n", escape(&caption)));
+                let _ = write!(self.out, "{indent}[{}]({url})\n\n", escape(&caption));
             }
             "affine:embed-linked-doc" | "affine:embed-synced-doc" => {
                 let page = ydoc::get_str(self.txn, &b, "prop:pageId").unwrap_or_default();
@@ -805,26 +807,25 @@ impl<'a, T: ReadTxn> Renderer<'a, T> {
                 if flavour == "affine:embed-synced-doc" {
                     self.warn("Synced doc embeds were exported as links.".into());
                 }
-                self.out.push_str(&format!(
+                let _ = write!(
+                    self.out,
                     "{indent}[{}]({LINKED_PAGE_SCHEME}{page})\n\n",
                     escape(&title)
-                ));
+                );
             }
             "affine:image" => {
                 let src = ydoc::get_str(self.txn, &b, "prop:sourceId").unwrap_or_default();
                 let caption = ydoc::get_str(self.txn, &b, "prop:caption").unwrap_or_default();
-                self.out
-                    .push_str(&format!("{indent}![{}](blob:{src})\n\n", escape(&caption)));
+                let _ = write!(self.out, "{indent}![{}](blob:{src})\n\n", escape(&caption));
             }
             "affine:attachment" => {
                 let src = ydoc::get_str(self.txn, &b, "prop:sourceId").unwrap_or_default();
                 let name = ydoc::get_str(self.txn, &b, "prop:name").unwrap_or_default();
-                self.out
-                    .push_str(&format!("{indent}[{}](blob:{src})\n\n", escape(&name)));
+                let _ = write!(self.out, "{indent}[{}](blob:{src})\n\n", escape(&name));
             }
             "affine:latex" => {
                 let latex = ydoc::get_str(self.txn, &b, "prop:latex").unwrap_or_default();
-                self.out.push_str(&format!("{indent}$$\n{latex}\n$$\n\n"));
+                let _ = write!(self.out, "{indent}$$\n{latex}\n$$\n\n");
             }
             "affine:note" => self.children(&b, depth),
             other => {
@@ -895,7 +896,7 @@ fn table_md(rows: &[Vec<String>], indent: &str) -> String {
     let mut out = String::new();
     out.push_str(&line(&rows[0]));
     out.push('\n');
-    out.push_str(&format!("{indent}|{}\n", " --- |".repeat(cols)));
+    let _ = writeln!(out, "{indent}|{}", " --- |".repeat(cols));
     for r in &rows[1..] {
         out.push_str(&line(r));
         out.push('\n');
@@ -961,10 +962,11 @@ pub fn frontmatter(title: &str, tags: &[String]) -> String {
     let quote = |s: &str| serde_json::to_string(s).unwrap_or_default();
     let mut out = format!("---\ntitle: {}\n", quote(title));
     if !tags.is_empty() {
-        out.push_str(&format!(
-            "tags: [{}]\n",
+        let _ = writeln!(
+            out,
+            "tags: [{}]",
             tags.iter().map(|t| quote(t)).collect::<Vec<_>>().join(", ")
-        ));
+        );
     }
     out.push_str("---\n\n");
     out

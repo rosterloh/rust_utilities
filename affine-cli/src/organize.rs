@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use yrs::{Any, Array, Map, Out, Transact};
 
-use crate::error::CliError;
+use crate::error::{CliError, ErrorCode};
 use crate::fail;
 use crate::meta;
 use crate::sync::Session;
@@ -91,12 +91,9 @@ pub fn find_collection(root: &YDoc, key: &str) -> Result<(u32, Collection)> {
         .collect();
     match named.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => fail!(
-            "collection_not_found",
-            "no collection with id or name {key:?}"
-        ),
+        [] => fail!(CollectionNotFound, "no collection with id or name {key:?}"),
         _ => fail!(
-            "collection_ambiguous",
+            CollectionAmbiguous,
             "several collections are named {key:?}; use the id"
         ),
     }
@@ -106,7 +103,7 @@ fn write_collection(root: &YDoc, index: Option<u32>, c: &Collection) {
     let setting = root.map("setting");
     let mut txn = root.doc.transact_mut();
     let arr = ydoc::ensure_array(&mut txn, &setting, "collections");
-    let value = ydoc::json_to_any(&serde_json::to_value(c).unwrap_or(Value::Null));
+    let value = ydoc::json_to_any(&serde_json::to_value(c).expect("Collection always serializes"));
     match index {
         Some(i) => {
             arr.remove(&mut txn, i);
@@ -120,7 +117,7 @@ fn write_collection(root: &YDoc, index: Option<u32>, c: &Collection) {
 
 pub fn create_collection(root: &YDoc, name: &str, rules: Option<Rules>) -> Result<Collection> {
     if name.trim().is_empty() {
-        fail!("invalid_arguments", "collection name must not be empty");
+        fail!(InvalidArguments, "collection name must not be empty");
     }
     let mut c = Collection {
         id: ydoc::new_id(),
@@ -146,7 +143,7 @@ pub fn update_collection(
 ) -> Result<Collection> {
     let (i, mut c) = find_collection(root, key)?;
     if let Some(n) = name {
-        c.name = n.trim().to_owned();
+        n.trim().clone_into(&mut c.name);
     }
     if let Some(r) = rules {
         c.allow_list = matching_docs(root, &r)?;
@@ -156,7 +153,15 @@ pub fn update_collection(
     Ok(c)
 }
 
-pub fn set_collection_doc(
+pub fn add_to_collection(root: &YDoc, key: &str, doc_id: &str) -> Result<(Collection, bool)> {
+    set_collection_doc(root, key, doc_id, true)
+}
+
+pub fn remove_from_collection(root: &YDoc, key: &str, doc_id: &str) -> Result<(Collection, bool)> {
+    set_collection_doc(root, key, doc_id, false)
+}
+
+fn set_collection_doc(
     root: &YDoc,
     key: &str,
     doc_id: &str,
@@ -201,7 +206,7 @@ fn validate_filter(f: &Filter) -> Result<()> {
     };
     if !ok {
         fail!(
-            "invalid_arguments",
+            InvalidArguments,
             "unsupported collection rule {} {}",
             f.field,
             f.operator
@@ -213,7 +218,7 @@ fn validate_filter(f: &Filter) -> Result<()> {
 /// Live doc ids matching the rules (used to rebuild a collection's allow-list).
 pub fn matching_docs(root: &YDoc, rules: &Rules) -> Result<Vec<String>> {
     if !matches!(rules.match_mode.as_str(), "all" | "any") {
-        fail!("invalid_arguments", "rules.match must be all or any");
+        fail!(InvalidArguments, "rules.match must be all or any");
     }
     for f in &rules.filters {
         validate_filter(f)?;
@@ -275,13 +280,40 @@ pub fn matching_docs(root: &YDoc, rules: &Rules) -> Result<Vec<String>> {
 
 // ── folders ────────────────────────────────────────────────────────────────────
 
+/// What a folder-tree node is; `type` in AFFiNE's `folders` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum NodeKind {
+    Folder,
+    Doc,
+    Tag,
+    Collection,
+}
+
+impl NodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Folder => "folder",
+            Self::Doc => "doc",
+            Self::Tag => "tag",
+            Self::Collection => "collection",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        [Self::Folder, Self::Doc, Self::Tag, Self::Collection]
+            .into_iter()
+            .find(|k| k.as_str() == s)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Node {
     pub id: String,
     pub parent_id: Option<String>,
     #[serde(rename = "type")]
-    pub kind: String,
+    pub kind: NodeKind,
     pub data: String,
     pub index: String,
 }
@@ -303,9 +335,9 @@ pub fn nodes(table: &YDoc) -> Vec<Node> {
         ) else {
             continue;
         };
-        if !matches!(kind.as_str(), "folder" | "doc" | "tag" | "collection") {
+        let Some(kind) = NodeKind::parse(&kind) else {
             continue;
-        }
+        };
         out.push(Node {
             id,
             parent_id: ydoc::get_str(&txn, &m, "parentId"),
@@ -325,7 +357,7 @@ pub fn folder_tree(nodes: &[Node]) -> Value {
             .filter(|n| n.parent_id.as_deref() == parent)
             .map(|n| {
                 let mut v = json!(n);
-                if n.kind == "folder" {
+                if n.kind == NodeKind::Folder {
                     v["name"] = json!(n.data);
                     v["children"] = Value::Array(build(nodes, Some(&n.id)));
                 }
@@ -375,9 +407,9 @@ fn last_index(nodes: &[Node], parent: Option<&str>) -> Option<String> {
 
 fn require_folder(nodes: &[Node], id: &str) -> Result<Node> {
     match nodes.iter().find(|n| n.id == id) {
-        Some(n) if n.kind == "folder" => Ok(n.clone()),
-        Some(_) => fail!("not_a_folder", "{id} is a link, not a folder"),
-        None => fail!("folder_not_found", "no folder {id}"),
+        Some(n) if n.kind == NodeKind::Folder => Ok(n.clone()),
+        Some(_) => fail!(NotAFolder, "{id} is a link, not a folder"),
+        None => fail!(FolderNotFound, "no folder {id}"),
     }
 }
 
@@ -390,7 +422,7 @@ fn write_node(table: &YDoc, node: &Node) {
         Some(p) => ydoc::set_str(&mut txn, &m, "parentId", p),
         None => ydoc::set_any(&mut txn, &m, "parentId", Any::Null),
     }
-    ydoc::set_str(&mut txn, &m, "type", &node.kind);
+    ydoc::set_str(&mut txn, &m, "type", node.kind.as_str());
     ydoc::set_str(&mut txn, &m, "data", &node.data);
     ydoc::set_str(&mut txn, &m, "index", &node.index);
 }
@@ -419,7 +451,7 @@ pub async fn create_folder(
     parent: Option<&str>,
 ) -> Result<Node> {
     if name.trim().is_empty() {
-        fail!("invalid_arguments", "folder name must not be empty");
+        fail!(InvalidArguments, "folder name must not be empty");
     }
     let (node, _) = session
         .update_table("folders", |t| {
@@ -430,7 +462,7 @@ pub async fn create_folder(
             let node = Node {
                 id: ydoc::new_id(),
                 parent_id: parent.map(str::to_owned),
-                kind: "folder".into(),
+                kind: NodeKind::Folder,
                 data: name.trim().to_owned(),
                 index: organize_key(last_index(&all, parent).as_deref(), None)?,
             };
@@ -445,24 +477,21 @@ pub async fn create_folder(
 pub async fn add_link(
     session: &mut Session,
     folder: &str,
-    kind: &str,
+    kind: NodeKind,
     target: &str,
 ) -> Result<String> {
-    if !matches!(kind, "doc" | "tag" | "collection") {
-        fail!(
-            "invalid_arguments",
-            "link type must be doc, tag or collection"
-        );
+    if kind == NodeKind::Folder {
+        fail!(InvalidArguments, "link type must be doc, tag or collection");
     }
     let root = session.load_root().await?;
     match kind {
-        "doc" => {
+        NodeKind::Doc => {
             meta::require_page(&root, target)?;
         }
-        "tag" => {
+        NodeKind::Tag => {
             meta::resolve_tag(&root, target)?;
         }
-        _ => {
+        NodeKind::Collection | NodeKind::Folder => {
             find_collection(&root, target)?;
         }
     }
@@ -478,7 +507,7 @@ pub async fn add_link(
             let node = Node {
                 id: ydoc::new_id(),
                 parent_id: Some(folder.to_owned()),
-                kind: kind.to_owned(),
+                kind,
                 data: target.to_owned(),
                 index: organize_key(last_index(&all, Some(folder)).as_deref(), None)?,
             };
@@ -493,7 +522,7 @@ pub async fn rename_folder(session: &mut Session, folder: &str, name: &str) -> R
     let (node, _) = session
         .update_table("folders", |t| {
             let mut node = require_folder(&nodes(t), folder)?;
-            node.data = name.trim().to_owned();
+            name.trim().clone_into(&mut node.data);
             write_node(t, &node);
             Ok(node)
         })
@@ -507,7 +536,7 @@ pub async fn move_node(session: &mut Session, id: &str, parent: Option<&str>) ->
         .update_table("folders", |t| {
             let all = nodes(t);
             let Some(mut node) = all.iter().find(|n| n.id == id).cloned() else {
-                fail!("node_not_found", "no sidebar node {id}");
+                fail!(NodeNotFound, "no sidebar node {id}");
             };
             match parent {
                 Some(p) => {
@@ -515,7 +544,7 @@ pub async fn move_node(session: &mut Session, id: &str, parent: Option<&str>) ->
                     let mut cur = Some(p.to_owned());
                     while let Some(c) = cur {
                         if c == id {
-                            fail!("invalid_arguments", "cannot move a folder inside itself");
+                            fail!(InvalidArguments, "cannot move a folder inside itself");
                         }
                         cur = all
                             .iter()
@@ -523,9 +552,9 @@ pub async fn move_node(session: &mut Session, id: &str, parent: Option<&str>) ->
                             .and_then(|n| n.parent_id.clone());
                     }
                 }
-                None if node.kind != "folder" => {
+                None if node.kind != NodeKind::Folder => {
                     return Err(CliError::new(
-                        "invalid_arguments",
+                        ErrorCode::InvalidArguments,
                         "only folders can sit at the top level",
                     )
                     .into());
@@ -547,7 +576,7 @@ pub async fn delete_node_tree(session: &mut Session, id: &str) -> Result<Vec<Str
         .update_table("folders", |t| {
             let all = nodes(t);
             if !all.iter().any(|n| n.id == id) {
-                fail!("node_not_found", "no sidebar node {id}");
+                fail!(NodeNotFound, "no sidebar node {id}");
             }
             let mut gone = Vec::new();
             let mut stack = vec![id.to_owned()];
@@ -595,12 +624,12 @@ pub async fn create_blueprint(
                 .collect();
             while let Some((p, b)) = stack.pop() {
                 if b.name.trim().is_empty() {
-                    fail!("invalid_arguments", "folder names must not be empty");
+                    fail!(InvalidArguments, "folder names must not be empty");
                 }
                 let node = Node {
                     id: ydoc::new_id(),
                     parent_id: p.clone(),
-                    kind: "folder".into(),
+                    kind: NodeKind::Folder,
                     data: b.name.trim().to_owned(),
                     index: organize_key(last_index(&all, p.as_deref()).as_deref(), None)?,
                 };
@@ -626,7 +655,7 @@ pub fn parse_icon(input: Option<&str>) -> Result<Option<Value>> {
     };
     if raw.is_empty() {
         fail!(
-            "invalid_arguments",
+            InvalidArguments,
             "icon must not be empty; use --clear to remove it"
         );
     }
@@ -720,7 +749,7 @@ mod tests {
         let f = Node {
             id: "f1".into(),
             parent_id: None,
-            kind: "folder".into(),
+            kind: NodeKind::Folder,
             data: "Work".into(),
             index: organize_key(None, None).unwrap(),
         };
@@ -728,7 +757,7 @@ mod tests {
         let l = Node {
             id: "l1".into(),
             parent_id: Some("f1".into()),
-            kind: "doc".into(),
+            kind: NodeKind::Doc,
             data: "doc1".into(),
             index: organize_key(None, None).unwrap(),
         };

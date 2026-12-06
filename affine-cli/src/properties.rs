@@ -17,7 +17,25 @@ use crate::sync::Session;
 use crate::ydoc::{self, YDoc, order};
 
 const CUSTOM: &str = "custom:";
-pub const TYPES: &[&str] = &["text", "number", "checkbox", "date"];
+/// Property types `create` can make. Reads keep the raw string: AFFiNE has more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum PropertyType {
+    Text,
+    Number,
+    Checkbox,
+    Date,
+}
+
+impl PropertyType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Number => "number",
+            Self::Checkbox => "checkbox",
+            Self::Date => "date",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Definition {
@@ -41,7 +59,7 @@ pub fn definitions(info: &YDoc) -> Vec<Definition> {
             continue;
         }
         defs.push(Definition {
-            id: ydoc::get_str(&txn, &m, "id").unwrap_or(key.clone()),
+            id: ydoc::get_str(&txn, &m, "id").unwrap_or_else(|| key.clone()),
             name: ydoc::get_str(&txn, &m, "name"),
             kind: ydoc::get_str(&txn, &m, "type").unwrap_or_else(|| "unknown".into()),
             index: ydoc::get_str(&txn, &m, "index"),
@@ -66,9 +84,9 @@ pub fn resolve(defs: &[Definition], key: &str) -> Result<Definition> {
         .collect();
     match named.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => fail!("property_not_found", "no custom property {key:?}"),
+        [] => fail!(PropertyNotFound, "no custom property {key:?}"),
         _ => fail!(
-            "property_ambiguous",
+            PropertyAmbiguous,
             "several properties are named {key:?}; use the id"
         ),
     }
@@ -107,7 +125,7 @@ pub fn encode(kind: &str, value: &str) -> Result<String> {
             "true" | "1" | "yes" => "true".into(),
             "false" | "0" | "no" => "false".into(),
             _ => fail!(
-                "invalid_property_value",
+                InvalidPropertyValue,
                 "checkbox property needs true or false, got {value:?}"
             ),
         },
@@ -120,14 +138,14 @@ pub fn encode(kind: &str, value: &str) -> Result<String> {
                 }
             }
             _ => fail!(
-                "invalid_property_value",
+                InvalidPropertyValue,
                 "number property needs a number, got {value:?}"
             ),
         },
         "date" => {
             if !valid_date(v) {
                 fail!(
-                    "invalid_property_value",
+                    InvalidPropertyValue,
                     "date property needs YYYY-MM-DD, got {value:?}"
                 );
             }
@@ -144,7 +162,7 @@ fn decode(kind: &str, raw: &Value) -> Value {
             .parse::<f64>()
             .ok()
             .map(|n| json!(n))
-            .unwrap_or(raw.clone()),
+            .unwrap_or_else(|| raw.clone()),
         _ => raw.clone(),
     }
 }
@@ -158,18 +176,12 @@ pub async fn list_definitions(session: &mut Session) -> Result<Vec<Definition>> 
 pub async fn create_definition(
     session: &mut Session,
     name: &str,
-    kind: &str,
+    kind: PropertyType,
     icon: Option<&str>,
 ) -> Result<Definition> {
-    if !TYPES.contains(&kind) {
-        fail!(
-            "invalid_arguments",
-            "property type must be one of {}",
-            TYPES.join(", ")
-        );
-    }
+    let kind = kind.as_str();
     if name.trim().is_empty() {
-        fail!("invalid_arguments", "property name must not be empty");
+        fail!(InvalidArguments, "property name must not be empty");
     }
     let (def, _) = session
         .update_table("docCustomPropertyInfo", |info| {
@@ -179,10 +191,7 @@ pub async fn create_definition(
                     .as_deref()
                     .is_some_and(|n| n.trim().eq_ignore_ascii_case(name.trim()))
             }) {
-                fail!(
-                    "property_exists",
-                    "a property named {name:?} already exists"
-                );
+                fail!(PropertyExists, "a property named {name:?} already exists");
             }
             let last = defs.iter().filter_map(|d| d.index.clone()).max();
             let def = Definition {
@@ -267,7 +276,7 @@ async fn require_live_doc(session: &mut Session, doc_id: &str) -> Result<()> {
     let page = meta::require_page(&root, doc_id)?;
     if page.in_trash {
         fail!(
-            "doc_in_trash",
+            DocInTrash,
             "document {doc_id} is in the trash; restore it first"
         );
     }

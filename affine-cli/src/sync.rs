@@ -21,16 +21,16 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
-use rust_socketio::asynchronous::{Client, ClientBuilder};
-use rust_socketio::{Payload, TransportType};
+use anyhow::{Context, Result};
+use rust_socketio::asynchronous::{Client, ClientBuilder, ReconnectSettings};
+use rust_socketio::{Event, Payload, TransportType};
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::timeout;
 use url::Url;
 
 use crate::client::AffineClient;
-use crate::error::CliError;
+use crate::error::{CliError, ErrorCode, code_of};
 use crate::ydoc::{self, YDoc};
 
 const ACK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -44,11 +44,19 @@ pub enum JoinMode {
     Batch,
 }
 
+/// `protocolVersion` sent on batch joins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    V1 = 1,
+    /// Read-only here: writes need AFFiNE lifecycle registration.
+    V2 = 2,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncSettings {
     pub mode: JoinMode,
     pub client_version: String,
-    pub protocol: u8,
+    pub protocol: Protocol,
     /// Set when detection was inconclusive and fell back to legacy.
     pub hint: Option<&'static str>,
 }
@@ -95,7 +103,7 @@ pub fn classify_join_mode(compatibility: Option<&str>) -> Result<(JoinMode, Opti
             .and_then(|n| n.parse::<u32>().ok());
         if beta.is_none_or(|n| n < 3) {
             return Err(CliError::new(
-                "sync_version_unsupported",
+                ErrorCode::SyncVersionUnsupported,
                 format!("AFFiNE {raw} uses an unverified pre-beta.3 sync contract"),
             )
             .guidance("Upgrade the server to 0.27.5-beta.3 or later.")
@@ -115,11 +123,11 @@ pub fn classify_join_mode(compatibility: Option<&str>) -> Result<(JoinMode, Opti
 
 fn settings_for(mode: JoinMode, hint: Option<&'static str>) -> Result<SyncSettings> {
     let protocol = match std::env::var("AFFINE_WS_PROTOCOL_VERSION").as_deref() {
-        Ok("2") => 2,
-        Ok("1") | Err(_) => 1,
+        Ok("2") => Protocol::V2,
+        Ok("1") | Err(_) => Protocol::V1,
         Ok(other) => {
             return Err(CliError::new(
-                "invalid_config",
+                ErrorCode::InvalidConfig,
                 format!("AFFINE_WS_PROTOCOL_VERSION must be 1 or 2, got {other}"),
             )
             .into());
@@ -147,7 +155,7 @@ async fn detect_settings(client: &AffineClient) -> Result<SyncSettings> {
         Ok("auto") | Err(_) => {}
         Ok(other) => {
             return Err(CliError::new(
-                "invalid_config",
+                ErrorCode::InvalidConfig,
                 format!("AFFINE_WS_JOIN_MODE must be auto, legacy or batch, got {other}"),
             )
             .into());
@@ -161,6 +169,8 @@ async fn detect_settings(client: &AffineClient) -> Result<SyncSettings> {
 /// One connection to a workspace's sync endpoint.
 pub struct Session {
     socket: Client,
+    /// Set (with a reason) once the server closes the connection.
+    closed: watch::Receiver<Option<String>>,
     pub workspace_id: String,
     pub settings: SyncSettings,
     joined: HashSet<String>,
@@ -170,16 +180,38 @@ pub struct Session {
 impl Session {
     pub async fn open(client: &AffineClient, workspace_id: &str) -> Result<Self> {
         let settings = detect_settings(client).await?;
+        let (closed_tx, closed) = watch::channel(None);
+        let closed_tx = Arc::new(closed_tx);
+        let on_close = Arc::clone(&closed_tx);
+        let on_drop = Arc::clone(&closed_tx);
         let mut builder = ClientBuilder::new(socket_io_url(client.base_url())?)
             .transport_type(TransportType::Websocket)
-            .reconnect(false)
-            .opening_header("x-affine-client-version", settings.client_version.as_str());
+            // rust_socketio fires no event when the websocket just drops (e.g. a frame
+            // over the server's maxHttpBufferSize); its reconnect hook is the only signal.
+            // The one reconnect it then makes is never used: every wait sees `closed` first.
+            .reconnect(true)
+            .reconnect_on_disconnect(true)
+            .max_reconnect_attempts(1)
+            .on_reconnect(move || {
+                on_drop.send_replace(Some("the connection dropped".to_owned()));
+                Box::pin(async { ReconnectSettings::new() })
+            })
+            .opening_header("x-affine-client-version", settings.client_version.as_str())
+            .on(Event::Close, move |_, _| {
+                on_close.send_replace(Some("the server closed the connection".to_owned()));
+                Box::pin(async {})
+            })
+            .on(Event::Error, move |payload, _| {
+                closed_tx
+                    .send_replace(Some(format!("socket error: {}", payload_to_json(&payload))));
+                Box::pin(async {})
+            });
         for (name, value) in client.auth_headers() {
             builder = builder.opening_header(name, value);
         }
         let socket = builder.connect().await.map_err(|e| {
             CliError::new(
-                "upstream_unavailable",
+                ErrorCode::UpstreamUnavailable,
                 format!("failed to connect to AFFiNE sync server: {e}"),
             )
             .retryable()
@@ -189,6 +221,7 @@ impl Session {
 
         let mut session = Self {
             socket,
+            closed,
             workspace_id: workspace_id.to_owned(),
             settings,
             joined: HashSet::new(),
@@ -199,9 +232,9 @@ impl Session {
     }
 
     pub fn writable(&self) -> Result<()> {
-        if self.settings.protocol == 2 {
+        if self.settings.protocol == Protocol::V2 {
             return Err(CliError::new(
-                "sync_protocol_unsupported",
+                ErrorCode::SyncProtocolUnsupported,
                 "sync protocol 2 is read-only in affine-cli; writes need AFFiNE lifecycle registration, which is not implemented",
             )
             .guidance("Use AFFINE_WS_PROTOCOL_VERSION=1 on workspaces whose lifecycle is inactive.")
@@ -224,7 +257,7 @@ impl Session {
                 });
                 self.emit("space:join", payload)
                     .await
-                    .map_err(|e| self.join_error(e))?;
+                    .map_err(|e| self.join_error(&e))?;
                 self.workspace_joined = true;
             }
             JoinMode::Batch => {
@@ -245,15 +278,15 @@ impl Session {
                     let payload = json!({
                         "spaces": spaces,
                         "clientVersion": self.settings.client_version,
-                        "protocolVersion": self.settings.protocol,
+                        "protocolVersion": self.settings.protocol as u8,
                     });
                     let ack = self
                         .emit("space:join-batch", payload)
                         .await
-                        .map_err(|e| self.join_error(e))?;
+                        .map_err(|e| self.join_error(&e))?;
                     if ack.get("success").and_then(Value::as_bool) != Some(true) {
                         return Err(CliError::new(
-                            "sync_version_rejected",
+                            ErrorCode::SyncVersionRejected,
                             format!(
                                 "AFFiNE rejected the batch join with clientVersion {}",
                                 self.settings.client_version
@@ -265,10 +298,10 @@ impl Session {
                     let echoed = ack.get("protocolVersion").and_then(Value::as_u64);
                     if echoed != Some(self.settings.protocol as u64) {
                         return Err(CliError::new(
-                            "sync_protocol_mismatch",
+                            ErrorCode::SyncProtocolMismatch,
                             format!(
                                 "AFFiNE answered with sync protocol {echoed:?} instead of {}",
-                                self.settings.protocol
+                                self.settings.protocol as u8
                             ),
                         )
                         .into());
@@ -280,25 +313,24 @@ impl Session {
         Ok(())
     }
 
-    fn join_error(&self, err: anyhow::Error) -> anyhow::Error {
+    fn join_error(&self, err: &anyhow::Error) -> anyhow::Error {
         let text = format!("{err:#}");
-        let mut cli = if text.contains("UNSUPPORTED_CLIENT_VERSION")
-            || text.contains("UnsupportedClientVersion")
-        {
-            CliError::new("sync_version_rejected", text)
-                .guidance("The server needs a different join mode; set AFFINE_WS_JOIN_MODE=batch for 0.27.5+ servers.")
-        } else if text.contains("timed out") {
-            CliError::new(
-                "timeout",
+        let mut cli = match code_of(err) {
+            Some(ErrorCode::SyncVersionRejected) => CliError::new(ErrorCode::SyncVersionRejected, text)
+                .guidance("The server needs a different join mode; set AFFINE_WS_JOIN_MODE=batch for 0.27.5+ servers."),
+            Some(ErrorCode::Timeout) => CliError::new(
+                ErrorCode::Timeout,
                 format!(
                     "{text} (mode {:?}, clientVersion {})",
                     self.settings.mode, self.settings.client_version
                 ),
             )
             .retryable()
-            .guidance("Check that /info is reachable or set AFFINE_WS_JOIN_MODE explicitly.")
-        } else {
-            CliError::new("sync_join_failed", text)
+            .guidance("Check that /info is reachable or set AFFINE_WS_JOIN_MODE explicitly."),
+            Some(code @ (ErrorCode::SyncDisconnected | ErrorCode::PermissionDenied | ErrorCode::AuthRequired)) => {
+                CliError::new(code, text)
+            }
+            _ => CliError::new(ErrorCode::SyncJoinFailed, text),
         };
         if let Some(hint) = self.settings.hint {
             cli.guidance = Some(
@@ -334,20 +366,21 @@ impl Session {
                     None => Ok(Some(YDoc::new())),
                 }
             }
-            Err(err) if is_doc_not_found(&err) => Ok(None),
-            Err(err) => {
-                if format!("{err:#}").contains("NOT_IN_SPACE") {
+            Err(err) => match code_of(&err) {
+                Some(ErrorCode::DocNotFound) => Ok(None),
+                Some(ErrorCode::SyncNotJoined) => {
                     self.joined.remove(doc_id);
+                    Err(err)
                 }
-                Err(err)
-            }
+                _ => Err(err),
+            },
         }
     }
 
     pub async fn load_required(&mut self, doc_id: &str) -> Result<YDoc> {
         self.load(doc_id).await?.ok_or_else(|| {
             CliError::new(
-                "doc_not_found",
+                ErrorCode::DocNotFound,
                 format!(
                     "document {doc_id} was not found in workspace {}",
                     self.workspace_id
@@ -362,7 +395,7 @@ impl Session {
         let id = self.workspace_id.clone();
         self.load(&id).await?.ok_or_else(|| {
             CliError::new(
-                "workspace_root_unavailable",
+                ErrorCode::WorkspaceRootUnavailable,
                 format!("workspace root document {id} could not be loaded"),
             )
             .retryable()
@@ -390,19 +423,14 @@ impl Session {
         let ack = self
             .emit("space:push-doc-update", payload)
             .await
-            .map_err(|err| {
-                if format!("{err:#}").contains("timed out") {
-                    CliError::new(
-                        "write_ack_uncertain",
-                        format!(
-                            "AFFiNE may have applied the update to {doc_id} but did not confirm it"
-                        ),
-                    )
-                    .guidance(format!("Read document {doc_id} before retrying."))
-                    .into()
-                } else {
-                    err
-                }
+            .map_err(|err| match code_of(&err) {
+                Some(ErrorCode::Timeout | ErrorCode::SyncDisconnected) => CliError::new(
+                    ErrorCode::WriteAckUncertain,
+                    format!("AFFiNE may have applied the update to {doc_id} but did not confirm it: {err:#}"),
+                )
+                .guidance(format!("Read document {doc_id} before retrying."))
+                .into(),
+                _ => err,
             })?;
         Ok(ack
             .get("timestamp")
@@ -511,7 +539,7 @@ impl Session {
             .await
         {
             Ok(v) => Some(v),
-            Err(err) if format!("{err:#}").contains("timed out") => None,
+            Err(err) if code_of(&err) == Some(ErrorCode::Timeout) => None,
             Err(err) => return Err(err),
         };
         let verified_absent = self
@@ -565,16 +593,33 @@ impl Session {
             .await
             .map_err(|e| {
                 CliError::new(
-                    "upstream_unavailable",
+                    ErrorCode::UpstreamUnavailable,
                     format!("failed to emit {event}: {e}"),
                 )
                 .retryable()
             })?;
 
-        let value = timeout(wait + Duration::from_secs(2), rx)
-            .await
-            .map_err(|_| anyhow!("timed out waiting for ack on {event}"))?
-            .map_err(|_| anyhow!("ack channel dropped for {event}"))?;
+        // Fail as soon as the server hangs up instead of waiting out the ack timeout.
+        let mut closed = self.closed.clone();
+        let mut rx = rx;
+        let value = tokio::select! {
+            biased;
+            ack = timeout(wait + Duration::from_secs(2), &mut rx) => ack
+                .map_err(|_| CliError::new(ErrorCode::Timeout, format!("timed out waiting for ack on {event}")).retryable())?
+                .map_err(|_| CliError::new(ErrorCode::SyncDisconnected, format!("ack channel dropped for {event}")))?,
+            reason = closed.wait_for(Option::is_some) => {
+                let reason = reason.ok().and_then(|r| r.clone()).unwrap_or_else(|| "connection lost".to_owned());
+                // A server that acks and then hangs up (a rejected join) races its own
+                // close; the ack callback runs on another task, so give it a moment.
+                match timeout(Duration::from_millis(200), &mut rx).await {
+                    Ok(Ok(ack)) => ack,
+                    _ => return Err(CliError::new(ErrorCode::SyncDisconnected, format!("{event}: {reason}"))
+                        .retryable()
+                        .guidance("A single update over the server's websocket message limit (maxHttpBufferSize) also closes the connection.")
+                        .into()),
+                }
+            }
+        };
         let value = match value {
             Value::Array(mut items) if items.len() == 1 => items.remove(0),
             other => other,
@@ -586,15 +631,16 @@ impl Session {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let message = error.get("message").and_then(Value::as_str).unwrap_or("");
-            return Err(anyhow!("{event} failed: {name}: {message}"));
+            return Err(CliError::from_affine(
+                name,
+                None,
+                ErrorCode::SyncError,
+                format!("{event} failed: {name}: {message}"),
+            )
+            .into());
         }
         Ok(value.get("data").cloned().unwrap_or(value))
     }
-}
-
-fn is_doc_not_found(err: &anyhow::Error) -> bool {
-    let text = format!("{err:#}");
-    text.contains("DOC_NOT_FOUND") || text.contains("DocNotFound")
 }
 
 fn payload_to_json(payload: &Payload) -> Value {
@@ -608,7 +654,9 @@ fn payload_to_json(payload: &Payload) -> Value {
         }
         Payload::Binary(bytes) => json!({ "binary_len": bytes.len() }),
         #[allow(deprecated)]
-        Payload::String(s) => serde_json::from_str::<Value>(s).unwrap_or(Value::String(s.clone())),
+        Payload::String(s) => {
+            serde_json::from_str::<Value>(s).unwrap_or_else(|_| Value::String(s.clone()))
+        }
     }
 }
 
@@ -661,7 +709,7 @@ mod tests {
             let err = classify_join_mode(Some(v)).unwrap_err();
             assert_eq!(
                 crate::error::classify(&err).code,
-                "sync_version_unsupported"
+                ErrorCode::SyncVersionUnsupported
             );
         }
     }

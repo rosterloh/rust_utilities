@@ -38,7 +38,7 @@ If that fails, check `$AFFINE_CLI config show` and `$AFFINE_CLI auth session`. S
 
 ## Every command prints JSON
 
-All subcommands emit pretty-printed JSON to stdout (`doc export --raw` prints plain Markdown). Failures print one JSON object to stderr and exit 1: `{"ok": false, "code": "doc_not_found", "message": …, "retryable": bool, "guidance": …}`. Branch on `code`, not the message. `retryable: true` means retrying may help; for `write_ack_uncertain` read the doc back before retrying. For simple field selection `jq` is fine; for anything that touches doc content (summaries, titles from `--resolve`, search highlights) **prefer Python** — AFFiNE's output can contain raw control characters that `jq` refuses to parse.
+All subcommands emit pretty-printed JSON to stdout (`doc export --raw` prints plain Markdown). Failures print one JSON object to stderr and exit 1: `{"ok": false, "code": "doc_not_found", "message": …, "retryable": bool, "guidance": …}`. Branch on `code`, not the message. `retryable: true` means retrying may help; for `write_ack_uncertain` read the doc back before retrying. `rate_limited` and `upstream_unavailable` are retryable after a pause; `sync_disconnected` on a very large write means the update exceeded the server's websocket message limit, so split it (e.g. `doc append` in parts). For simple field selection `jq` is fine; for anything that touches doc content (summaries, titles from `--resolve`, search highlights) **prefer Python** — AFFiNE's output can contain raw control characters that `jq` refuses to parse.
 
 ```bash
 # fine for simple field selection

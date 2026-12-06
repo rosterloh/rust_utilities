@@ -81,7 +81,9 @@ const SEED_WS = process.env.SEED_WS || 'ws1';
 }
 
 const stats = { joins: 0, joinBatches: 0, pushes: 0, rejectedLegacyJoins: 0, pushIntents: [] };
-const io = new Server(server, { transports: ['websocket'] });
+// AFFiNE's own default (base/websocket/config.ts); socket.io's 1 MB default drops big docs.
+const MAX_BUFFER = Number(process.env.MAX_BUFFER || 1e8);
+const io = new Server(server, { transports: ['websocket'], maxHttpBufferSize: MAX_BUFFER });
 
 io.on('connection', socket => {
   const auth = socket.handshake.headers.authorization || socket.handshake.headers.cookie;

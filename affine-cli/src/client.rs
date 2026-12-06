@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderValue, SET_COOKIE};
 use reqwest::multipart::{Form, Part};
 use reqwest::{Client, Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::error::{CliError, ErrorCode};
 
 #[derive(Debug, Clone)]
 pub enum AuthState {
@@ -280,7 +282,11 @@ impl AffineClient {
 
         let status = response.status();
         if !status.is_success() && status != StatusCode::NOT_FOUND {
-            bail!("HTTP {} on HEAD blob {}", status.as_u16(), key);
+            return Err(CliError::from_status(
+                status.as_u16(),
+                format!("HTTP {} on HEAD blob {key}", status.as_u16()),
+            )
+            .into());
         }
 
         let headers = response.headers();
@@ -372,11 +378,15 @@ impl AffineClient {
 
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            bail!(
-                "HTTP {} from presigned PUT: {}",
+            return Err(CliError::from_status(
                 status.as_u16(),
-                body.chars().take(400).collect::<String>()
-            );
+                format!(
+                    "HTTP {} from presigned PUT: {}",
+                    status.as_u16(),
+                    body.chars().take(400).collect::<String>()
+                ),
+            )
+            .into());
         }
 
         Ok(PresignedPutOutcome { status, etag })
@@ -581,17 +591,15 @@ impl AffineClient {
             .await
             .context("failed to decode GraphQL response")?;
 
-        if !status.is_success() {
-            let errors = envelope
-                .errors
-                .as_ref()
-                .map(|errors| format_graphql_errors(errors))
-                .unwrap_or_else(|| "request failed".to_owned());
-            bail!("GraphQL HTTP error {}: {errors}", status.as_u16());
+        if let Some(errors) = envelope.errors.as_deref().filter(|e| !e.is_empty()) {
+            return Err(graphql_error(errors, status).into());
         }
-
-        if let Some(errors) = envelope.errors {
-            bail!("{}", format_graphql_errors(&errors));
+        if !status.is_success() {
+            return Err(CliError::from_status(
+                status.as_u16(),
+                format!("GraphQL HTTP error {}: request failed", status.as_u16()),
+            )
+            .into());
         }
 
         envelope
@@ -617,6 +625,21 @@ struct GraphQlError {
 struct GraphQlExtensions {
     #[serde(default)]
     code: Option<String>,
+    /// AFFiNE's error name, e.g. `DOC_NOT_FOUND`.
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    status: Option<u16>,
+}
+
+/// Classify by the first error's AFFiNE name or status; keep every message.
+fn graphql_error(errors: &[GraphQlError], status: StatusCode) -> CliError {
+    let ext = errors[0].extensions.as_ref();
+    let name = ext.and_then(|e| e.name.as_deref()).unwrap_or("");
+    let status = ext
+        .and_then(|e| e.status)
+        .or_else(|| (!status.is_success()).then(|| status.as_u16()));
+    CliError::from_affine(name, status, ErrorCode::GraphqlError, format_graphql_errors(errors))
 }
 
 fn format_graphql_errors(errors: &[GraphQlError]) -> String {
@@ -669,12 +692,12 @@ fn http_json_error(status: StatusCode, body: &Value) -> anyhow::Error {
         .and_then(Value::as_str)
         .unwrap_or("request failed");
     let code = body.get("name").and_then(Value::as_str).unwrap_or("");
-
-    if code.is_empty() {
-        anyhow!("HTTP {}: {message}", status.as_u16())
+    let text = if code.is_empty() {
+        format!("HTTP {}: {message}", status.as_u16())
     } else {
-        anyhow!("HTTP {}: {message} ({code})", status.as_u16())
-    }
+        format!("HTTP {}: {message} ({code})", status.as_u16())
+    };
+    CliError::from_affine(code, Some(status.as_u16()), ErrorCode::Error, text).into()
 }
 
 fn normalize_base_url(base_url: &str) -> String {
