@@ -32,6 +32,8 @@
   accept a tag id or name.
 - `blob usage` no longer requests `blobsSize`, which 0.27.5 removed (use
   `quota.usedStorageQuota`).
+- Dependencies: `dirs` 6 → 7; lockfile refreshed (clap 4.6.10, tokio 1.54.1,
+  reqwest 0.13.5, serde_json 1.0.156, uuid 1.29.3, anyhow 1.0.105).
 
 ### Fixed
 - Tag names containing quotes no longer break tag creation (they were spliced into
