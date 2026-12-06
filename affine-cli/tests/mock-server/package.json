@@ -1,0 +1,10 @@
+{
+  "name": "affine-cli-mock-server",
+  "private": true,
+  "type": "module",
+  "description": "Mock AFFiNE sync server for affine-cli end-to-end tests",
+  "dependencies": {
+    "socket.io": "^4.8.4",
+    "yjs": "^13.6.33"
+  }
+}

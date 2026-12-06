@@ -1,9 +1,18 @@
+mod blocks;
 mod client;
+mod commands;
 mod config;
+mod database;
+mod docs;
+mod error;
+mod markdown;
+mod meta;
+mod organize;
+mod properties;
 mod queries;
+mod surface;
 mod sync;
-mod tags;
-mod yjs_engine;
+mod ydoc;
 
 use std::path::{Path, PathBuf};
 
@@ -48,6 +57,38 @@ enum Command {
     Blob(BlobCommand),
     #[command(subcommand)]
     Tag(TagCommand),
+    /// Edit individual blocks in a doc.
+    #[command(subcommand)]
+    Block(commands::BlockCommand),
+    /// Simple tables (affine:table blocks).
+    #[command(subcommand)]
+    Table(commands::TableCommand),
+    /// Database blocks: columns, rows, views.
+    #[command(subcommand, alias = "db")]
+    Database(commands::DatabaseCommand),
+    /// Edgeless canvas: shapes, connectors, text, groups, notes, frames.
+    #[command(subcommand)]
+    Canvas(commands::CanvasCommand),
+    /// Native mindmaps on the edgeless canvas.
+    #[command(subcommand)]
+    Mindmap(commands::MindmapCommand),
+    /// Sidebar collections.
+    #[command(subcommand)]
+    Collection(commands::CollectionCommand),
+    /// Sidebar folders.
+    #[command(subcommand)]
+    Folder(commands::FolderCommand),
+    /// Doc custom properties.
+    #[command(subcommand)]
+    Property(commands::PropertyCommand),
+    /// Doc comments.
+    #[command(subcommand)]
+    Comment(commands::CommentCommand),
+    #[command(subcommand)]
+    Notification(commands::NotificationCommand),
+    /// Your profile and notification settings.
+    #[command(subcommand)]
+    Profile(commands::ProfileCommand),
     #[command(subcommand)]
     Config(ConfigCommand),
 }
@@ -59,33 +100,42 @@ enum TagCommand {
     List {
         workspace_id: String,
     },
-    /// Create a new tag.
+    /// Create a new tag (returns the existing one if the name is taken).
     Create {
         workspace_id: String,
         name: String,
-        #[arg(long, default_value = "#4A90D9")]
-        color: String,
+        /// CSS colour; defaults to AFFiNE's tag palette.
+        #[arg(long)]
+        color: Option<String>,
     },
-    /// Assign a tag to a document.
+    /// Assign a tag (id or name) to a document.
     Assign {
         workspace_id: String,
         doc_id: String,
-        tag_id: String,
+        tag: String,
+        /// Create the tag if no tag has that name.
+        #[arg(long)]
+        create: bool,
     },
-    /// Remove a tag from a document.
+    /// Remove a tag (id or name) from a document.
     Unassign {
         workspace_id: String,
         doc_id: String,
-        tag_id: String,
+        tag: String,
     },
-    /// Delete a tag entirely (removes from all documents).
+    /// Delete a tag (id or name) entirely, detaching it from all documents.
     Delete {
         workspace_id: String,
-        tag_id: String,
+        tag: String,
     },
     /// List all pages with their current tag assignments.
     Pages {
         workspace_id: String,
+    },
+    /// List the documents carrying a tag (id or name).
+    Docs {
+        workspace_id: String,
+        tag: String,
     },
 }
 
@@ -183,8 +233,12 @@ enum WorkspaceCommand {
         init: Option<PathBuf>,
     },
     Update(WorkspaceUpdateArgs),
+    /// Permanently delete a workspace.
     Delete {
         id: String,
+        /// Must repeat the workspace id.
+        #[arg(long)]
+        confirm: String,
     },
 }
 
@@ -227,11 +281,13 @@ enum DocCommand {
     /// Manage per-user roles on a doc.
     #[command(subcommand)]
     Role(DocRoleCommand),
-    /// Move a doc to the workspace trash (via the real-time sync endpoint).
+    /// Move a doc to the workspace trash (recoverable with `doc restore`).
     Trash {
         workspace_id: String,
         doc_id: String,
     },
+    #[command(flatten)]
+    Content(commands::ContentCommand),
 }
 
 #[derive(Args, Debug)]
@@ -449,7 +505,9 @@ enum BlobUploadMode {
 #[tokio::main]
 async fn main() {
     if let Err(err) = run().await {
-        eprintln!("error: {err:#}");
+        // One JSON object on stderr: { ok, code, message, retryable, guidance }.
+        let cli = error::classify(&err);
+        eprintln!("{}", serde_json::to_string_pretty(&cli.to_json()).unwrap_or_else(|_| cli.to_string()));
         std::process::exit(1);
     }
 }
@@ -489,37 +547,104 @@ async fn run() -> Result<()> {
             let client = build_client(&cli_context, &config_path, &mut config).await?;
             handle_tag(command, &client).await
         }
+        command => {
+            let client = build_client(&cli_context, &config_path, &mut config).await?;
+            let value = match command {
+                Command::Block(c) => commands::handle_block(c, &client).await?,
+                Command::Table(c) => commands::handle_table(c, &client).await?,
+                Command::Database(c) => commands::handle_database(c, &client).await?,
+                Command::Canvas(c) => commands::handle_canvas(c, &client).await?,
+                Command::Mindmap(c) => commands::handle_mindmap(c, &client).await?,
+                Command::Collection(c) => commands::handle_collection(c, &client).await?,
+                Command::Folder(c) => commands::handle_folder(c, &client).await?,
+                Command::Property(c) => commands::handle_property(c, &client).await?,
+                Command::Comment(c) => commands::handle_comment(c, &client).await?,
+                Command::Notification(c) => commands::handle_notification(c, &client).await?,
+                Command::Profile(c) => commands::handle_profile(c, &client).await?,
+                _ => unreachable!("handled above"),
+            };
+            print_json_pretty(&value)
+        }
     }
 }
 
 /// Handle tag subcommands.
 async fn handle_tag(command: TagCommand, client: &AffineClient) -> Result<()> {
-    match command {
-        TagCommand::List { workspace_id } => {
-            let tags = tags::list_tags(client, &workspace_id).await?;
-            print_json_pretty(&json!(tags))
+    let workspace_id = match &command {
+        TagCommand::List { workspace_id }
+        | TagCommand::Create { workspace_id, .. }
+        | TagCommand::Assign { workspace_id, .. }
+        | TagCommand::Unassign { workspace_id, .. }
+        | TagCommand::Delete { workspace_id, .. }
+        | TagCommand::Pages { workspace_id }
+        | TagCommand::Docs { workspace_id, .. } => workspace_id.clone(),
+    };
+    let mut session = sync::Session::open(client, &workspace_id).await?;
+    let result = run_tag(command, &mut session).await;
+    session.close().await;
+    print_json_pretty(&result?)
+}
+
+async fn run_tag(command: TagCommand, session: &mut sync::Session) -> Result<Value> {
+    Ok(match command {
+        TagCommand::List { .. } => json!(meta::list_tags(&session.load_root().await?)),
+        TagCommand::Create { name, color, .. } => {
+            let ((tag, created), _) = session
+                .update_root(|root| meta::create_tag(root, &name, color.as_deref()))
+                .await?;
+            json!({ "tag": tag, "created": created })
         }
-        TagCommand::Create { workspace_id, name, color } => {
-            let tag = tags::create_tag(client, &workspace_id, &name, &color).await?;
-            print_json_pretty(&json!(tag))
+        TagCommand::Assign { doc_id, tag, create, .. } => {
+            let ((tag, changed), _) = session
+                .update_root(|root| {
+                    let tag = match meta::resolve_tag(root, &tag) {
+                        Ok(t) => t,
+                        Err(_) if create => meta::create_tag(root, &tag, None)?.0,
+                        Err(e) => return Err(e),
+                    };
+                    let changed = meta::assign_tag(root, &doc_id, &tag.id)?;
+                    Ok((tag, changed))
+                })
+                .await?;
+            json!({ "status": if changed { "assigned" } else { "already_assigned" }, "docId": doc_id, "tag": tag })
         }
-        TagCommand::Assign { workspace_id, doc_id, tag_id } => {
-            tags::assign_tag(client, &workspace_id, &doc_id, &tag_id).await?;
-            print_json_pretty(&json!({"status": "assigned", "doc_id": doc_id, "tag_id": tag_id}))
+        TagCommand::Unassign { doc_id, tag, .. } => {
+            let ((tag, changed), _) = session
+                .update_root(|root| {
+                    let tag = meta::resolve_tag(root, &tag)?;
+                    let changed = meta::unassign_tag(root, &doc_id, &tag.id)?;
+                    Ok((tag, changed))
+                })
+                .await?;
+            json!({ "status": if changed { "unassigned" } else { "not_assigned" }, "docId": doc_id, "tag": tag })
         }
-        TagCommand::Unassign { workspace_id, doc_id, tag_id } => {
-            tags::unassign_tag(client, &workspace_id, &doc_id, &tag_id).await?;
-            print_json_pretty(&json!({"status": "unassigned", "doc_id": doc_id, "tag_id": tag_id}))
+        TagCommand::Delete { tag, .. } => {
+            let ((tag, detached), _) = session
+                .update_root(|root| {
+                    let tag = meta::resolve_tag(root, &tag)?;
+                    let detached = meta::delete_tag(root, &tag.id);
+                    Ok((tag, detached))
+                })
+                .await?;
+            json!({ "status": "deleted", "tag": tag, "detachedFromDocs": detached })
         }
-        TagCommand::Delete { workspace_id, tag_id } => {
-            tags::delete_tag(client, &workspace_id, &tag_id).await?;
-            print_json_pretty(&json!({"status": "deleted", "tag_id": tag_id}))
+        TagCommand::Pages { .. } => {
+            let pages: Vec<Value> = meta::list_pages(&session.load_root().await?)
+                .into_iter()
+                .map(|p| json!({ "id": p.id, "title": p.title, "tags": p.tags }))
+                .collect();
+            json!({ "pages": pages })
         }
-        TagCommand::Pages { workspace_id } => {
-            let pages = tags::list_tag_pages(client, &workspace_id).await?;
-            print_json_pretty(&json!({"pages": pages}))
+        TagCommand::Docs { tag, .. } => {
+            let root = session.load_root().await?;
+            let tag = meta::resolve_tag(&root, &tag)?;
+            let docs: Vec<_> = meta::list_pages(&root)
+                .into_iter()
+                .filter(|p| p.tags.contains(&tag.id))
+                .collect();
+            json!({ "tag": tag, "docs": docs })
         }
-    }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -797,7 +922,14 @@ async fn handle_workspace(command: WorkspaceCommand, client: &AffineClient) -> R
                 .await?;
             print_json_pretty(&data)
         }
-        WorkspaceCommand::Delete { id } => {
+        WorkspaceCommand::Delete { id, confirm } => {
+            if confirm != id {
+                return Err(error::CliError::new(
+                    "confirmation_mismatch",
+                    "--confirm must repeat the workspace id to delete it",
+                )
+                .into());
+            }
             let data = client
                 .graphql(
                     queries::DELETE_WORKSPACE_QUERY,
@@ -978,16 +1110,27 @@ async fn handle_doc(command: DocCommand, client: &AffineClient) -> Result<()> {
             print_json_pretty(&data)
         }
         DocCommand::Role(sub) => handle_doc_role(sub, client).await,
+        DocCommand::Content(sub) => {
+            let value = commands::handle_content(sub, client).await?;
+            if value.is_null() {
+                return Ok(());
+            }
+            print_json_pretty(&value)
+        }
         DocCommand::Trash {
             workspace_id,
             doc_id,
         } => {
-            let outcome = sync::delete_doc(client, &workspace_id, &doc_id).await?;
+            let mut session = sync::Session::open(client, &workspace_id).await?;
+            let result = session
+                .update_root(|root| meta::set_trash(root, &doc_id, true))
+                .await;
+            session.close().await;
+            let (changed, _) = result?;
             print_json_pretty(&json!({
-                "trashed": true,
+                "status": if changed { "trashed" } else { "already_trashed" },
                 "workspaceId": workspace_id,
                 "docId": doc_id,
-                "server": outcome,
             }))
         }
     }

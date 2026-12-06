@@ -57,7 +57,7 @@ impl AffineClient {
     ) -> Result<Self> {
         let base_url = normalize_base_url(&base_url.into());
         let http = Client::builder()
-            .user_agent("affine-cli/0.1.0")
+            .user_agent(concat!("affine-cli/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()
             .context("failed to build HTTP client")?;
@@ -546,8 +546,28 @@ impl AffineClient {
         }
     }
 
-    pub fn client_version(&self) -> &str {
-        &self.client_version
+    /// The server's `/info` `compatibility` version, used to pick the sync join mode.
+    /// `None` when the endpoint is missing, slow (2 s budget) or redirects.
+    pub async fn server_compatibility(&self) -> Option<String> {
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .ok()?;
+        let mut request = http.get(self.join_path("/info"));
+        for (name, value) in self.auth_headers() {
+            request = request.header(name, value);
+        }
+        let response = request.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let bytes = response.bytes().await.ok()?;
+        if bytes.len() > 64 * 1024 {
+            return None;
+        }
+        let body: Value = serde_json::from_slice(&bytes).ok()?;
+        body.get("compatibility")?.as_str().map(str::to_owned)
     }
 
     fn join_path(&self, path: &str) -> String {

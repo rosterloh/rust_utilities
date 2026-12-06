@@ -357,7 +357,6 @@ query listBlobs($workspaceId: String!) {
 pub const BLOB_USAGE_QUERY: &str = r#"
 query blobUsage($workspaceId: String!) {
   workspace(id: $workspaceId) {
-    blobsSize
     quota {
       name
       blobLimit
@@ -443,5 +442,130 @@ mutation sendVerifyEmail($callbackUrl: String!) {
 pub const VERIFY_EMAIL_QUERY: &str = r#"
 mutation verifyEmail($token: String!) {
   verifyEmail(token: $token)
+}
+"#;
+
+// ── comments ──────────────────────────────────────────────────────────────────
+
+pub const LIST_COMMENTS_QUERY: &str = r#"
+query listComments($workspaceId: String!, $docId: String!, $pagination: PaginationInput!) {
+  workspace(id: $workspaceId) {
+    comments(docId: $docId, pagination: $pagination) {
+      totalCount
+      pageInfo { hasNextPage endCursor }
+      edges {
+        cursor
+        node {
+          id
+          content
+          createdAt
+          updatedAt
+          resolved
+          user { id name avatarUrl }
+          replies { id content createdAt updatedAt user { id name avatarUrl } }
+        }
+      }
+    }
+  }
+}
+"#;
+
+pub const CREATE_COMMENT_QUERY: &str = r#"
+mutation createComment($input: CommentCreateInput!) {
+  createComment(input: $input) { id content createdAt updatedAt resolved }
+}
+"#;
+
+pub const CREATE_REPLY_QUERY: &str = r#"
+mutation createReply($input: ReplyCreateInput!) {
+  createReply(input: $input) { id commentId content createdAt updatedAt }
+}
+"#;
+
+pub const UPDATE_COMMENT_QUERY: &str = r#"
+mutation updateComment($input: CommentUpdateInput!) {
+  updateComment(input: $input)
+}
+"#;
+
+pub const DELETE_COMMENT_QUERY: &str = r#"
+mutation deleteComment($id: String!) {
+  deleteComment(id: $id)
+}
+"#;
+
+pub const RESOLVE_COMMENT_QUERY: &str = r#"
+mutation resolveComment($input: CommentResolveInput!) {
+  resolveComment(input: $input)
+}
+"#;
+
+// ── version history ───────────────────────────────────────────────────────────
+
+pub const LIST_HISTORIES_QUERY: &str = r#"
+query listHistories($workspaceId: String!, $guid: String!, $take: Int, $before: DateTime) {
+  workspace(id: $workspaceId) {
+    histories(guid: $guid, take: $take, before: $before) {
+      id
+      timestamp
+      workspaceId
+      editor { name avatarUrl }
+    }
+  }
+}
+"#;
+
+pub const RECOVER_DOC_QUERY: &str = r#"
+mutation recoverDoc($workspaceId: String!, $guid: String!, $timestamp: DateTime!) {
+  recoverDoc(workspaceId: $workspaceId, guid: $guid, timestamp: $timestamp)
+}
+"#;
+
+// ── notifications and account ─────────────────────────────────────────────────
+
+pub const LIST_NOTIFICATIONS_QUERY: &str = r#"
+query listNotifications($pagination: PaginationInput!) {
+  currentUser {
+    notifications(pagination: $pagination) {
+      totalCount
+      pageInfo { hasNextPage endCursor }
+      edges {
+        cursor
+        node { id type body read level createdAt updatedAt }
+      }
+    }
+  }
+}
+"#;
+
+pub const READ_NOTIFICATION_QUERY: &str = r#"
+mutation readNotification($id: String!) {
+  readNotification(id: $id)
+}
+"#;
+
+pub const READ_ALL_NOTIFICATIONS_QUERY: &str = r#"
+mutation readAllNotifications {
+  readAllNotifications
+}
+"#;
+
+pub const UPDATE_PROFILE_QUERY: &str = r#"
+mutation updateProfile($input: UpdateUserInput!) {
+  updateProfile(input: $input) { id name email avatarUrl }
+}
+"#;
+
+pub const UPDATE_SETTINGS_QUERY: &str = r#"
+mutation updateSettings($input: UpdateUserSettingsInput!) {
+  updateSettings(input: $input)
+}
+"#;
+
+pub const USER_SETTINGS_QUERY: &str = r#"
+query userSettings {
+  currentUser {
+    settings { receiveCommentEmail receiveInvitationEmail receiveMentionEmail }
+  }
 }
 "#;
