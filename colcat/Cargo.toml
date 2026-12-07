@@ -6,7 +6,6 @@ description = "Small application to list and print values from collectd sockets"
 keywords = ["cross-platform", "cli", "utility"]
 categories = ["command-line-utilities"]
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 readme.workspace = true
 rust-version.workspace = true

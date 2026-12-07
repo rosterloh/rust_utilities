@@ -6,7 +6,6 @@ description = "Application to read json data from an api"
 keywords = ["cross-platform", "cli", "utility"]
 categories = ["command-line-utilities"]
 license.workspace = true
-homepage.workspace = true
 repository.workspace = true
 readme.workspace = true
 rust-version.workspace = true
