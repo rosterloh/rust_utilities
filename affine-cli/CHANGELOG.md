@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.2] — 2026-12-07
+
+### Fixed
+- `blob download`, `head`, `delete` and `abort-upload` accept keys starting with
+  `-`. AFFiNE's base64url content-hash keys can, and were rejected as unknown options.
+- `blob upload` honours `--key` and `--mime` on the GraphQL path (the default for
+  files under ~5 MiB). It sent the file name, which AFFiNE uses as the blob key, and a
+  MIME type guessed from the extension.
+
+### Known issues
+- `blob head` gets HTTP 403 from AFFiNE 0.27.4 while `blob download` of the same key
+  succeeds; cause not yet found.
+
 ## [0.4.1] — 2026-12-06
 
 ### Fixed
