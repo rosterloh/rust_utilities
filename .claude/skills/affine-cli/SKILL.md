@@ -13,7 +13,7 @@ The CLI is a workspace member — build once, then invoke the debug binary:
 
 ```bash
 cargo build -p affine-cli                                  # build if missing
-AFFINE_CLI=/home/rio/src/github/rosterloh/rust_utilities/target/debug/affine-cli
+AFFINE_CLI=$(git rev-parse --show-toplevel)/target/debug/affine-cli
 $AFFINE_CLI --help
 ```
 
@@ -23,18 +23,13 @@ Each Bash invocation in the harness runs in its own shell, so `AFFINE_CLI=…` d
 
 ## Auth is already configured
 
-The user typically has two env vars set:
-
-- `AFFINE_BASE_URL` — e.g. `https://affine.rosterloh.com`
-- `AFFINE_API_TOKEN` — a bearer token (Bearer auth)
-
-With those set, every subcommand just works. Verify with:
+Credentials come from `config.json` (server, cookies or a `--native` refreshable token, written by `auth login`) in the platform config dir: `~/Library/Application Support/affine-cli/` on macOS, `~/.config/affine-cli/` on Linux. `AFFINE_BASE_URL` + `AFFINE_API_TOKEN` (or `--server`/`--token`) override it. Verify with:
 
 ```bash
 $AFFINE_CLI auth whoami
 ```
 
-If that fails, check `$AFFINE_CLI config show` and `$AFFINE_CLI auth session`. Session cookies (from `auth login`) live in `~/.config/affine-cli/config.json`.
+If that fails, check `$AFFINE_CLI config show` and `$AFFINE_CLI auth session`.
 
 ## Every command prints JSON
 
@@ -75,7 +70,7 @@ The user's primary workspace id is usually available from `workspace list`. When
 - `doc role revoke <ws> <docId> --user U`
 - `doc role default <ws> <docId> --role <DocRole>`
 - `doc trash <ws> <docId>` / `doc restore <ws> <docId>` — recoverable trash (AFFiNE's own trash flag)
-- `doc delete <ws> <docId> --confirm <docId>` — **permanent**: unlinks from parents, removes the page, deletes content
+- `doc delete <ws> <docId> --confirm <docId>` — **permanent** removal from the workspace: unlinks from parents and removes the page; the server keeps the content (see gotcha #4)
 
 ### Document content (sync protocol)
 - `doc create <ws> --title T [--markdown M | --markdown-file F|-] [--kind meeting-notes|project-hub|spec|wiki] [--parent <docId>] [--folder <folderId>] [--tag name]... [--strict]`
@@ -139,7 +134,7 @@ The user's primary workspace id is usually available from `workspace list`. When
 - `auth logout` — revokes the native session if one is active, otherwise signs out the cookie session
 
 ### Escape hatch
-`$AFFINE_CLI graphql --query <text> [--variables <json>]` or `--query-file <path>`. Use this whenever a feature isn't exposed as a dedicated subcommand: workspace members, invites, comments, Copilot sessions, or the advanced `workspace.search` (Elasticsearch-style) operation. Introspect with:
+`$AFFINE_CLI graphql --query <text> [--variables <json>]` or `--query-file <path>`. Use this whenever a feature isn't exposed as a dedicated subcommand: workspace members, invites, Copilot sessions, or the advanced `workspace.search` (Elasticsearch-style) operation. Introspect with:
 
 ```bash
 $AFFINE_CLI graphql --query '{ __schema { mutationType { fields { name args { name } } } } }'
@@ -184,7 +179,7 @@ $AFFINE_CLI graphql --query '{ __type(name:"WorkspaceType") { fields { name args
 
 3. **Content commands use the realtime sync protocol, not GraphQL.** Tags, collections, folders, properties, block edits and Markdown import/export all read and write Yjs docs over Socket.IO. The CLI picks the join style from the server's `/info` version (`space:join` up to 0.27.4, `space:join-batch` from 0.27.5-beta.3). If a proxy hides `/info`, set `AFFINE_WS_JOIN_MODE=legacy|batch`. Sync protocol 2 (`AFFINE_WS_PROTOCOL_VERSION=2`) is read-only here: writes fail with `sync_protocol_unsupported`.
 
-4. **`doc trash` is recoverable; `doc delete` is not.** `doc trash` sets AFFiNE's trash flag (the doc shows in the UI's Trash, `doc read` reports `inTrash: true`, `doc restore` brings it back). `doc delete --confirm <id>` removes the page and its content for good. (Before 0.4.0, `doc trash` called `space:delete-doc`, which permanently deleted the content while leaving the page listed.)
+4. **`doc trash` is recoverable; `doc delete` is not, but it does not erase content.** `doc trash` sets AFFiNE's trash flag (the doc shows in the UI's Trash, `doc read` reports `inTrash: true`, `doc restore` brings it back). `doc delete --confirm <id>` unlinks the doc and removes its page entry for good, so it vanishes from the UI. AFFiNE servers (0.27.x, canary too) acknowledge the content delete without doing it, so the doc still loads by id: the result says `contentRetained: true` with a warning. Tell the user that when they ask to delete something sensitive; editing the content away first (`doc replace --allow-empty`) is the only client-side mitigation, and version history still holds the old snapshots.
 
 5. **Ids can start with `-`.** AFFiNE ids are nanoids, and some begin with `-`, which the argument parser reads as a flag. Pass those with `--option=<id>` or put positional ids after `--` (e.g. `doc read -- "$WS" "-abc…"`).
 
@@ -192,7 +187,7 @@ $AFFINE_CLI graphql --query '{ __type(name:"WorkspaceType") { fields { name args
 
 7. **`blob upload` key = filename.** The legacy GraphQL upload path picks the blob key from the multipart filename, not from `--key`. If you need a specific key, use `--mode presigned` (where supported) or rename the file on disk first.
 
-8. **Rate limits.** Default is 120 req / 60 s; sensitive endpoints are stricter. When iterating over many docs, add a small sleep or batch through `doc recent`/`workspace.searchDocs` instead of hammering `doc get`.
+8. **Rate limits.** Default is 120 req / 60 s; sensitive endpoints are stricter. When iterating over many docs, add a small sleep or batch through `doc recent`/`doc search` instead of hammering `doc get`.
 
 9. **"Empty doc" has no clean API signal.** `doc read`/`doc fidelity` now show the actual blocks, which settles it for any single doc. `DocType` exposes `title`, `summary`, and `mode`, but **no** `contentLength`, `blockCount`, or `children` field, so you cannot reliably tell a brand-new blank page from an intentional section-header page (e.g. Head / Torso / Arms that act as parents) from the list response alone. Treat these cues as *candidates only* and confirm with the user before trashing:
    - **Strong candidate:** `title` is null or visually an id-like string, `summary` is empty, `createdAt ≈ updatedAt` (within seconds), no one else has touched it.
@@ -346,7 +341,7 @@ $AFFINE_CLI graphql --query '
 
 ### Advanced search with filters
 
-`doc search` only exposes keyword + limit. For anything richer (boolean/match/boost/exists), use the raw `workspace.search` operation through `graphql`:
+`doc search` only exposes keyword + limit. For anything richer (boolean/match/boost/exists), use the raw `workspace.search` or `workspace.aggregate` operation through `graphql`. Avoid `workspace.searchDocs`: on 0.27.4 it fails with a 500 on blocks indexed before 0.27, which is why `doc search` uses `aggregate`.
 
 ```bash
 $AFFINE_CLI graphql --query-file search.graphql --variables '{"id":"…","input":{"table":"doc","query":{…},"options":{…}}}'
