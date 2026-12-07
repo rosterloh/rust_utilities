@@ -94,7 +94,8 @@ affine-cli doc role update  <workspace-id> <doc-id> --user U1 --role Reader
 affine-cli doc role revoke  <workspace-id> <doc-id> --user U1
 affine-cli doc role default <workspace-id> <doc-id> --role Manager
 
-# Trash is recoverable; delete is permanent and must be confirmed
+# Trash is recoverable; delete removes the doc from the workspace and must be confirmed.
+# AFFiNE servers keep the content (the result says `contentRetained: true`)
 affine-cli doc trash   <workspace-id> <doc-id>
 affine-cli doc restore <workspace-id> <doc-id>
 affine-cli doc delete  <workspace-id> <doc-id> --confirm <doc-id>
@@ -249,9 +250,10 @@ straight from the doc's root block.
 
 ### Advanced search
 
-`doc search` exposes the public `searchDocs` operation, which takes only a keyword
-and a limit. The richer `workspace.search` operation (Elasticsearch-style boolean /
-match / boost / exists queries) is reachable through the raw `graphql` subcommand:
+`doc search` runs a keyword query through `workspace.aggregate`, because AFFiNE 0.27.4's
+`searchDocs` fails on blocks indexed before 0.27. The richer `workspace.search` operation
+(Elasticsearch-style boolean / match / boost / exists queries) is reachable through the raw
+`graphql` subcommand:
 
 ```bash
 affine-cli graphql --query-file my_search.graphql \

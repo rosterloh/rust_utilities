@@ -272,25 +272,19 @@ query getDocAnalytics($workspaceId: String!, $docId: String!, $input: DocPageAna
 }
 "#;
 
+// `searchDocs` (0.27.4) crashes on blocks indexed before 0.27 (no `unitId`); `aggregate` returns raw hits.
 pub const SEARCH_DOCS_QUERY: &str = r#"
-query searchDocs($id: String!, $input: SearchDocsInput!) {
+query searchDocs($id: String!, $input: AggregateInput!) {
   workspace(id: $id) {
-    searchDocs(input: $input) {
-      docId
-      title
-      blockId
-      highlight
-      createdAt
-      updatedAt
-      createdByUser {
-        id
-        name
-        avatarUrl
-      }
-      updatedByUser {
-        id
-        name
-        avatarUrl
+    aggregate(input: $input) {
+      buckets {
+        key
+        hits {
+          nodes {
+            fields
+            highlights
+          }
+        }
       }
     }
   }

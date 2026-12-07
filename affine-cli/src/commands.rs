@@ -249,7 +249,7 @@ pub enum ContentCommand {
         workspace_id: String,
         doc_id: String,
     },
-    /// Permanently delete a doc's content and registry entry, unlinking it from parents.
+    /// Permanently remove a doc from the workspace, unlinking it from parents. AFFiNE servers keep its content.
     Delete {
         workspace_id: String,
         doc_id: String,
@@ -490,7 +490,7 @@ async fn handle_history(command: HistoryCommand, client: &AffineClient) -> Resul
     match command {
         HistoryCommand::List { workspace_id, doc_id, take, before } => {
             client
-                .graphql(queries::LIST_HISTORIES_QUERY, Some("listHistories"), json!({ "workspaceId": workspace_id, "guid": doc_id, "take": take, "before": before }))
+                .graphql(queries::LIST_HISTORIES_QUERY, Some("listHistories"), history_list_vars(&workspace_id, &doc_id, take, before.as_deref()))
                 .await
         }
         HistoryCommand::Recover { workspace_id, doc_id, timestamp } => {
@@ -499,6 +499,15 @@ async fn handle_history(command: HistoryCommand, client: &AffineClient) -> Resul
                 .await
         }
     }
+}
+
+// An explicit `before: null` skips the server's default and crashes its resolver (0.27.4); omit it instead.
+fn history_list_vars(workspace_id: &str, doc_id: &str, take: i64, before: Option<&str>) -> Value {
+    let mut vars = json!({ "workspaceId": workspace_id, "guid": doc_id, "take": take });
+    if let Some(before) = before {
+        vars["before"] = json!(before);
+    }
+    vars
 }
 
 // ── blocks ─────────────────────────────────────────────────────────────────────
@@ -2077,6 +2086,13 @@ pub async fn handle_profile(command: ProfileCommand, client: &AffineClient) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_list_omits_unset_before() {
+        let v = history_list_vars("w", "d", 5, None);
+        assert!(v.get("before").is_none());
+        assert_eq!(history_list_vars("w", "d", 5, Some("2026-12-01T00:00:00Z"))["before"], "2026-12-01T00:00:00Z");
+    }
 
     #[test]
     fn assignments_parse_json_values() {

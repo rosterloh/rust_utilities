@@ -1039,16 +1039,12 @@ async fn handle_doc(command: DocCommand, client: &AffineClient) -> Result<()> {
                 .graphql(
                     queries::SEARCH_DOCS_QUERY,
                     Some("searchDocs"),
-                    json!({
-                        "id": args.workspace_id,
-                        "input": {
-                            "keyword": args.keyword,
-                            "limit": args.limit,
-                        }
-                    }),
+                    search_docs_vars(&args.workspace_id, &args.keyword, args.limit),
                 )
                 .await?;
-            print_json_pretty(&data)
+            let mut docs = search_docs_from_aggregate(&data);
+            fill_missing_titles(client, &args.workspace_id, &mut docs).await?;
+            print_json_pretty(&json!({ "workspace": { "searchDocs": docs } }))
         }
         DocCommand::Analytics(args) => {
             let mut input = Map::new();
@@ -1135,6 +1131,92 @@ async fn handle_doc(command: DocCommand, client: &AffineClient) -> Result<()> {
             }))
         }
     }
+}
+
+/// The query `searchDocs` runs server-side: blocks matching the keyword, grouped by doc,
+/// with a doc's title block ranked first.
+fn search_docs_vars(workspace_id: &str, keyword: &str, limit: i64) -> Value {
+    json!({
+        "id": workspace_id,
+        "input": {
+            "table": "block",
+            "field": "docId",
+            "query": {
+                "type": "boolean",
+                "occur": "must",
+                "queries": [
+                    { "type": "match", "field": "content", "match": keyword },
+                    {
+                        "type": "boolean",
+                        "occur": "should",
+                        "queries": [
+                            { "type": "match", "field": "content", "match": keyword },
+                            {
+                                "type": "boost",
+                                "boost": 1.5,
+                                "query": { "type": "match", "field": "flavour", "match": "affine:page" },
+                            },
+                        ],
+                    },
+                ],
+            },
+            "options": {
+                "hits": {
+                    "fields": ["blockId", "flavour", "content", "createdAt", "updatedAt", "createdByUserId", "updatedByUserId"],
+                    "highlights": [{ "field": "content", "before": "<b>", "end": "</b>" }],
+                    "pagination": { "limit": 2 },
+                },
+                "pagination": { "limit": limit },
+            },
+        },
+    })
+}
+
+/// One entry per doc bucket, from its best hit. `title` is null unless that hit is the title block.
+fn search_docs_from_aggregate(data: &Value) -> Vec<Value> {
+    let first = |v: &Value| v.get(0).cloned().unwrap_or(Value::Null);
+    let buckets = data["workspace"]["aggregate"]["buckets"].as_array();
+    buckets
+        .into_iter()
+        .flatten()
+        .filter_map(|bucket| {
+            let node = bucket["hits"]["nodes"].get(0)?;
+            let f = &node["fields"];
+            let is_title = f["flavour"].get(0).and_then(Value::as_str) == Some("affine:page");
+            Some(json!({
+                "docId": bucket["key"],
+                "blockId": first(&f["blockId"]),
+                "title": if is_title { first(&f["content"]) } else { Value::Null },
+                "highlight": first(&node["highlights"]["content"]),
+                "createdAt": first(&f["createdAt"]),
+                "updatedAt": first(&f["updatedAt"]),
+                "createdByUserId": first(&f["createdByUserId"]),
+                "updatedByUserId": first(&f["updatedByUserId"]),
+            }))
+        })
+        .collect()
+}
+
+/// Look up titles for hits that were not the title block, in one aliased query.
+async fn fill_missing_titles(client: &AffineClient, workspace_id: &str, docs: &mut [Value]) -> Result<()> {
+    let missing: Vec<usize> = (0..docs.len()).filter(|&i| docs[i]["title"].is_null()).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut vars = Map::new();
+    vars.insert("id".into(), json!(workspace_id));
+    let (mut params, mut fields) = (String::new(), String::new());
+    for &i in &missing {
+        write!(params, ", $d{i}: String!")?;
+        write!(fields, " d{i}: doc(docId: $d{i}) {{ title }}")?;
+        vars.insert(format!("d{i}"), docs[i]["docId"].clone());
+    }
+    let query = format!("query searchTitles($id: String!{params}) {{ workspace(id: $id) {{{fields} }} }}");
+    let data = client.graphql(&query, Some("searchTitles"), Value::Object(vars)).await?;
+    for i in missing {
+        docs[i]["title"] = data["workspace"][format!("d{i}")]["title"].clone();
+    }
+    Ok(())
 }
 
 async fn handle_doc_role(command: DocRoleCommand, client: &AffineClient) -> Result<()> {
@@ -1985,4 +2067,31 @@ fn urlencoding_encode(value: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_hits_map_without_projection_fields() {
+        // Blocks indexed before 0.27 have no unitId/sourceHash; the mapping must not need them.
+        let data = json!({ "workspace": { "aggregate": { "buckets": [
+            { "key": "docA", "hits": { "nodes": [{
+                "fields": { "blockId": ["b1"], "flavour": ["affine:page"], "content": ["Synapse"], "updatedAt": ["2026-06-18T09:13:52.000Z"] },
+                "highlights": { "content": ["<b>Synapse</b>"] }
+            }] } },
+            { "key": "docB", "hits": { "nodes": [{
+                "fields": { "blockId": ["b2"], "flavour": ["affine:paragraph"], "content": ["about Synapse"] },
+                "highlights": null
+            }] } },
+            { "key": "docC", "hits": { "nodes": [] } }
+        ] } } });
+        let docs = search_docs_from_aggregate(&data);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0]["title"], "Synapse");
+        assert_eq!(docs[0]["highlight"], "<b>Synapse</b>");
+        assert_eq!(docs[1]["docId"], "docB");
+        assert!(docs[1]["title"].is_null() && docs[1]["highlight"].is_null());
+    }
 }

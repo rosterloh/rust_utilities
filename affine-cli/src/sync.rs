@@ -524,7 +524,7 @@ impl Session {
         Ok(ts)
     }
 
-    /// Permanently delete a doc's content on the server (not the recoverable trash).
+    /// Ask the server to delete a doc's content (not the recoverable trash). AFFiNE 0.27 acks without deleting.
     pub async fn delete_doc(&mut self, doc_id: &str) -> Result<Value> {
         self.writable()?;
         self.join(&[doc_id.to_owned()]).await?;
