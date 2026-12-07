@@ -889,10 +889,25 @@ mod tests {
 
     #[test]
     fn delete_report_flags_retained_content() {
-        let kept = delete_report("d", true, vec![], json!({ "acknowledged": true, "verifiedAbsent": false }));
+        let kept = delete_report(
+            "d",
+            true,
+            vec![],
+            json!({ "acknowledged": true, "verifiedAbsent": false }),
+        );
         assert_eq!(kept["contentRetained"], true);
-        assert!(kept["warnings"][0].as_str().unwrap().contains("kept its content"));
-        let gone = delete_report("d", true, vec![], json!({ "acknowledged": true, "verifiedAbsent": true }));
+        assert!(
+            kept["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("kept its content")
+        );
+        let gone = delete_report(
+            "d",
+            true,
+            vec![],
+            json!({ "acknowledged": true, "verifiedAbsent": true }),
+        );
         assert_eq!(gone["contentRetained"], false);
         assert!(gone.get("warnings").is_none());
     }

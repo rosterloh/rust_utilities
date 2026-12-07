@@ -51,6 +51,13 @@ pub struct AffineClient {
     auth: AuthState,
 }
 
+/// A file for a GraphQL multipart upload; `name` and `mime` default to the path's.
+pub struct UploadFile<'a> {
+    pub path: &'a Path,
+    pub name: Option<&'a str>,
+    pub mime: Option<&'a str>,
+}
+
 impl AffineClient {
     pub fn new(
         base_url: impl Into<String>,
@@ -183,12 +190,17 @@ impl AffineClient {
         operation_name: &str,
         variables: Value,
         file_variable: &str,
-        file_path: &Path,
+        file: UploadFile<'_>,
     ) -> Result<Value> {
-        let file_name = file_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| anyhow!("invalid upload file name: {}", file_path.display()))?;
+        let file_path = file.path;
+        // AFFiNE's setBlob stores the blob under the multipart file name.
+        let file_name = match file.name {
+            Some(name) => name,
+            None => file_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| anyhow!("invalid upload file name: {}", file_path.display()))?,
+        };
 
         let bytes = tokio::fs::read(file_path)
             .await
@@ -209,9 +221,11 @@ impl AffineClient {
             "0": [format!("variables.{file_variable}")]
         });
 
-        let mime = mime_guess::from_path(file_path)
-            .first_or_octet_stream()
-            .to_string();
+        let mime = file.mime.map(str::to_owned).unwrap_or_else(|| {
+            mime_guess::from_path(file_path)
+                .first_or_octet_stream()
+                .to_string()
+        });
 
         let part = Part::bytes(bytes)
             .file_name(file_name.to_owned())
@@ -351,10 +365,7 @@ impl AffineClient {
         bytes: Vec<u8>,
         headers: Option<&serde_json::Map<String, Value>>,
     ) -> Result<PresignedPutOutcome> {
-        let mut builder = self
-            .http
-            .request(Method::PUT, url)
-            .body(bytes);
+        let mut builder = self.http.request(Method::PUT, url).body(bytes);
 
         if let Some(headers) = headers {
             for (name, value) in headers {
@@ -502,7 +513,12 @@ impl AffineClient {
     /// "native" client (`x-affine-client-kind: native`). The server only issues bearer
     /// access/refresh tokens (session exchange/refresh/revoke) for requests carrying
     /// this header.
-    fn native_request(&self, method: Method, url: &str, native: bool) -> Result<reqwest::RequestBuilder> {
+    fn native_request(
+        &self,
+        method: Method,
+        url: &str,
+        native: bool,
+    ) -> Result<reqwest::RequestBuilder> {
         let mut request = self.base_request(method, url)?;
         if native {
             request = request.header("x-affine-client-kind", "native");
@@ -639,7 +655,12 @@ fn graphql_error(errors: &[GraphQlError], status: StatusCode) -> CliError {
     let status = ext
         .and_then(|e| e.status)
         .or_else(|| (!status.is_success()).then(|| status.as_u16()));
-    CliError::from_affine(name, status, ErrorCode::GraphqlError, format_graphql_errors(errors))
+    CliError::from_affine(
+        name,
+        status,
+        ErrorCode::GraphqlError,
+        format_graphql_errors(errors),
+    )
 }
 
 fn format_graphql_errors(errors: &[GraphQlError]) -> String {

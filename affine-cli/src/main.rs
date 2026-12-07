@@ -22,7 +22,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
-use client::{AffineClient, AuthState};
+use client::{AffineClient, AuthState, UploadFile};
 use config::{ConfigFile, default_config_path};
 
 const DEFAULT_CLIENT_VERSION: &str = "0.25.0";
@@ -98,9 +98,7 @@ enum Command {
 #[derive(Subcommand, Debug)]
 enum TagCommand {
     /// List all tags in the workspace.
-    List {
-        workspace_id: String,
-    },
+    List { workspace_id: String },
     /// Create a new tag (returns the existing one if the name is taken).
     Create {
         workspace_id: String,
@@ -125,19 +123,11 @@ enum TagCommand {
         tag: String,
     },
     /// Delete a tag (id or name) entirely, detaching it from all documents.
-    Delete {
-        workspace_id: String,
-        tag: String,
-    },
+    Delete { workspace_id: String, tag: String },
     /// List all pages with their current tag assignments.
-    Pages {
-        workspace_id: String,
-    },
+    Pages { workspace_id: String },
     /// List the documents carrying a tag (id or name).
-    Docs {
-        workspace_id: String,
-        tag: String,
-    },
+    Docs { workspace_id: String, tag: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -264,7 +254,9 @@ enum DocCommand {
     /// Fetch recently updated docs (populates title/summary).
     Recent(DocListArgs),
     /// List docs that have been published publicly.
-    PublicList { workspace_id: String },
+    PublicList {
+        workspace_id: String,
+    },
     Get {
         workspace_id: String,
         doc_id: String,
@@ -443,6 +435,8 @@ enum BlobCommand {
     Upload(BlobUploadArgs),
     Download {
         workspace_id: String,
+        // Content-hash keys are base64url and may start with '-'.
+        #[arg(allow_hyphen_values = true)]
         key: String,
         #[arg(long)]
         output: Option<PathBuf>,
@@ -450,6 +444,8 @@ enum BlobCommand {
     /// Probe a blob's size / content-type without fetching the body.
     Head {
         workspace_id: String,
+        // Content-hash keys are base64url and may start with '-'.
+        #[arg(allow_hyphen_values = true)]
         key: String,
     },
     /// Show storage usage for the workspace.
@@ -463,12 +459,16 @@ enum BlobCommand {
     /// Abort an in-flight multipart upload.
     AbortUpload {
         workspace_id: String,
+        // Content-hash keys are base64url and may start with '-'.
+        #[arg(allow_hyphen_values = true)]
         key: String,
         #[arg(long)]
         upload_id: String,
     },
     Delete {
         workspace_id: String,
+        // Content-hash keys are base64url and may start with '-'.
+        #[arg(allow_hyphen_values = true)]
         key: String,
         #[arg(long)]
         permanently: bool,
@@ -508,7 +508,10 @@ async fn main() {
     if let Err(err) = run().await {
         // One JSON object on stderr: { ok, code, message, retryable, guidance }.
         let cli = error::classify(&err);
-        eprintln!("{}", serde_json::to_string_pretty(&cli.to_json()).unwrap_or_else(|_| cli.to_string()));
+        eprintln!(
+            "{}",
+            serde_json::to_string_pretty(&cli.to_json()).unwrap_or_else(|_| cli.to_string())
+        );
         std::process::exit(1);
     }
 }
@@ -595,7 +598,12 @@ async fn run_tag(command: TagCommand, session: &mut sync::Session) -> Result<Val
                 .await?;
             json!({ "tag": tag, "created": created })
         }
-        TagCommand::Assign { doc_id, tag, create, .. } => {
+        TagCommand::Assign {
+            doc_id,
+            tag,
+            create,
+            ..
+        } => {
             let ((tag, changed), _) = session
                 .update_root(|root| {
                     let tag = match meta::resolve_tag(root, &tag) {
@@ -707,9 +715,7 @@ async fn handle_auth(
                     )
                     .await?
             } else {
-                bail!(
-                    "pass `--password PW` or `--magic-link` to choose an auth flow"
-                );
+                bail!("pass `--password PW` or `--magic-link` to choose an auth flow");
             };
 
             config.server = Some(server.clone());
@@ -761,18 +767,26 @@ async fn handle_auth(
         AuthCommand::Whoami => {
             let client = build_client(cli, config_path, config).await?;
             let data = client
-                .graphql(queries::CURRENT_USER_QUERY, Some("getCurrentUser"), json!({}))
+                .graphql(
+                    queries::CURRENT_USER_QUERY,
+                    Some("getCurrentUser"),
+                    json!({}),
+                )
                 .await?;
             print_json_pretty(&data)
         }
         AuthCommand::Session => {
             let client = build_client(cli, config_path, config).await?;
-            let data = client.rest_json(Method::GET, "/api/auth/session", None).await?;
+            let data = client
+                .rest_json(Method::GET, "/api/auth/session", None)
+                .await?;
             print_json_pretty(&data)
         }
         AuthCommand::Sessions => {
             let client = build_client(cli, config_path, config).await?;
-            let data = client.rest_json(Method::GET, "/api/auth/sessions", None).await?;
+            let data = client
+                .rest_json(Method::GET, "/api/auth/sessions", None)
+                .await?;
             print_json_pretty(&data)
         }
         AuthCommand::MagicLinkConfirm(args) => {
@@ -868,7 +882,11 @@ async fn handle_workspace(command: WorkspaceCommand, client: &AffineClient) -> R
     match command {
         WorkspaceCommand::List => {
             let data = client
-                .graphql(queries::LIST_WORKSPACES_QUERY, Some("getWorkspaces"), json!({}))
+                .graphql(
+                    queries::LIST_WORKSPACES_QUERY,
+                    Some("getWorkspaces"),
+                    json!({}),
+                )
                 .await?;
             print_json_pretty(&data)
         }
@@ -890,12 +908,20 @@ async fn handle_workspace(command: WorkspaceCommand, client: &AffineClient) -> R
                         "createWorkspace",
                         json!({}),
                         "init",
-                        &init,
+                        UploadFile {
+                            path: &init,
+                            name: None,
+                            mime: None,
+                        },
                     )
                     .await?
             } else {
                 client
-                    .graphql(queries::CREATE_WORKSPACE_QUERY, Some("createWorkspace"), json!({}))
+                    .graphql(
+                        queries::CREATE_WORKSPACE_QUERY,
+                        Some("createWorkspace"),
+                        json!({}),
+                    )
                     .await?
             };
             print_json_pretty(&data)
@@ -947,7 +973,14 @@ async fn handle_doc(command: DocCommand, client: &AffineClient) -> Result<()> {
     match command {
         DocCommand::List(args) => {
             let data = if args.all {
-                collect_all_docs_paginated(client, &args.workspace_id, None, args.after.as_deref(), args.resolve).await?
+                collect_all_docs_paginated(
+                    client,
+                    &args.workspace_id,
+                    None,
+                    args.after.as_deref(),
+                    args.resolve,
+                )
+                .await?
             } else {
                 client
                     .graphql(
@@ -982,7 +1015,14 @@ async fn handle_doc(command: DocCommand, client: &AffineClient) -> Result<()> {
         }
         DocCommand::Recent(args) => {
             let data = if args.all {
-                collect_all_docs_paginated(client, &args.workspace_id, Some(true), args.after.as_deref(), false).await?
+                collect_all_docs_paginated(
+                    client,
+                    &args.workspace_id,
+                    Some(true),
+                    args.after.as_deref(),
+                    false,
+                )
+                .await?
             } else {
                 client
                     .graphql(
@@ -1119,9 +1159,7 @@ async fn handle_doc(command: DocCommand, client: &AffineClient) -> Result<()> {
             doc_id,
         } => {
             let mut session = sync::Session::open(client, &workspace_id).await?;
-            let result = session
-                .update_root(|root| meta::trash(root, &doc_id))
-                .await;
+            let result = session.update_root(|root| meta::trash(root, &doc_id)).await;
             session.close().await;
             let (changed, _) = result?;
             print_json_pretty(&json!({
@@ -1198,8 +1236,14 @@ fn search_docs_from_aggregate(data: &Value) -> Vec<Value> {
 }
 
 /// Look up titles for hits that were not the title block, in one aliased query.
-async fn fill_missing_titles(client: &AffineClient, workspace_id: &str, docs: &mut [Value]) -> Result<()> {
-    let missing: Vec<usize> = (0..docs.len()).filter(|&i| docs[i]["title"].is_null()).collect();
+async fn fill_missing_titles(
+    client: &AffineClient,
+    workspace_id: &str,
+    docs: &mut [Value],
+) -> Result<()> {
+    let missing: Vec<usize> = (0..docs.len())
+        .filter(|&i| docs[i]["title"].is_null())
+        .collect();
     if missing.is_empty() {
         return Ok(());
     }
@@ -1211,8 +1255,11 @@ async fn fill_missing_titles(client: &AffineClient, workspace_id: &str, docs: &m
         write!(fields, " d{i}: doc(docId: $d{i}) {{ title }}")?;
         vars.insert(format!("d{i}"), docs[i]["docId"].clone());
     }
-    let query = format!("query searchTitles($id: String!{params}) {{ workspace(id: $id) {{{fields} }} }}");
-    let data = client.graphql(&query, Some("searchTitles"), Value::Object(vars)).await?;
+    let query =
+        format!("query searchTitles($id: String!{params}) {{ workspace(id: $id) {{{fields} }} }}");
+    let data = client
+        .graphql(&query, Some("searchTitles"), Value::Object(vars))
+        .await?;
     for i in missing {
         docs[i]["title"] = data["workspace"][format!("d{i}")]["title"].clone();
     }
@@ -1295,7 +1342,9 @@ fn find_doc_edges_mut(value: &mut Value) -> Option<&mut Vec<Value>> {
         "/workspace/recentlyUpdatedDocs/edges",
     ];
     // Find the path with a shared borrow first, so the mutable borrow is taken once.
-    let path = PATHS.into_iter().find(|p| value.pointer(p).is_some_and(Value::is_array))?;
+    let path = PATHS
+        .into_iter()
+        .find(|p| value.pointer(p).is_some_and(Value::is_array))?;
     value.pointer_mut(path)?.as_array_mut()
 }
 
@@ -1317,7 +1366,11 @@ async fn collect_all_docs_paginated(
     } else {
         queries::LIST_DOCS_QUERY
     };
-    let op_name = if use_recent { "listRecentDocs" } else { "listDocs" };
+    let op_name = if use_recent {
+        "listRecentDocs"
+    } else {
+        "listDocs"
+    };
 
     loop {
         let mut pagination = Map::new();
@@ -1337,18 +1390,35 @@ async fn collect_all_docs_paginated(
             )
             .await?;
 
-        let ws = page.get("data").and_then(|d| d.get("workspace")).or_else(|| page.get("workspace"));
-        let container_key = if use_recent { "recentlyUpdatedDocs" } else { "docs" };
+        let ws = page
+            .get("data")
+            .and_then(|d| d.get("workspace"))
+            .or_else(|| page.get("workspace"));
+        let container_key = if use_recent {
+            "recentlyUpdatedDocs"
+        } else {
+            "docs"
+        };
         let container = ws.and_then(|w| w.get(container_key));
-        let edges = container.and_then(|c| c.get("edges")).and_then(|e| e.as_array()).cloned().unwrap_or_default();
-        let _total = container.and_then(|c| c.get("totalCount")).and_then(Value::as_i64).unwrap_or(0);
+        let edges = container
+            .and_then(|c| c.get("edges"))
+            .and_then(|e| e.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let _total = container
+            .and_then(|c| c.get("totalCount"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
 
         if edges.is_empty() {
             break;
         }
 
         let page_info = container.and_then(|c| c.get("pageInfo"));
-        let has_next = page_info.and_then(|p| p.get("hasNextPage")).and_then(Value::as_bool).unwrap_or(false);
+        let has_next = page_info
+            .and_then(|p| p.get("hasNextPage"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         for edge in &edges {
             all_edges.push(edge.clone());
@@ -1357,11 +1427,19 @@ async fn collect_all_docs_paginated(
         if !has_next {
             break;
         }
-        cursor = edges.last().and_then(|e| e.get("cursor")).and_then(Value::as_str).map(|s| s.to_owned());
+        cursor = edges
+            .last()
+            .and_then(|e| e.get("cursor"))
+            .and_then(Value::as_str)
+            .map(|s| s.to_owned());
     }
 
     // Build a combined response
-    let container_key = if use_recent { "recentlyUpdatedDocs" } else { "docs" };
+    let container_key = if use_recent {
+        "recentlyUpdatedDocs"
+    } else {
+        "docs"
+    };
     let combined = json!({
         "data": {
             "workspace": {
@@ -1396,7 +1474,9 @@ async fn resolve_doc_list_titles(
     };
 
     for edge in edges.iter_mut() {
-        let Some(node) = edge.get_mut("node") else { continue };
+        let Some(node) = edge.get_mut("node") else {
+            continue;
+        };
         if node.get("title").and_then(Value::as_str).is_some() {
             continue;
         }
@@ -1535,14 +1615,11 @@ async fn handle_blob_upload(args: BlobUploadArgs, client: &AffineClient) -> Resu
         .await
         .with_context(|| format!("failed to stat upload file {}", args.file.display()))?;
     let size = metadata.len();
-    let mime = args
-        .mime
-        .clone()
-        .unwrap_or_else(|| {
-            mime_guess::from_path(&args.file)
-                .first_or_octet_stream()
-                .to_string()
-        });
+    let mime = args.mime.clone().unwrap_or_else(|| {
+        mime_guess::from_path(&args.file)
+            .first_or_octet_stream()
+            .to_string()
+    });
 
     let file_name_default = args
         .file
@@ -1564,7 +1641,11 @@ async fn handle_blob_upload(args: BlobUploadArgs, client: &AffineClient) -> Resu
                 "setBlob",
                 json!({ "workspaceId": args.workspace_id }),
                 "blob",
-                &args.file,
+                UploadFile {
+                    path: &args.file,
+                    name: Some(&key),
+                    mime: Some(&mime),
+                },
             )
             .await?;
         return print_json_pretty(&data);
@@ -1590,7 +1671,11 @@ async fn handle_blob_upload(args: BlobUploadArgs, client: &AffineClient) -> Resu
         .cloned()
         .ok_or_else(|| anyhow!("createBlobUpload returned no payload"))?;
 
-    if init.get("alreadyUploaded").and_then(Value::as_bool).unwrap_or(false) {
+    if init
+        .get("alreadyUploaded")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         return print_json_pretty(&json!({
             "key": init.get("blobKey").cloned().unwrap_or(Value::String(key)),
             "alreadyUploaded": true,
@@ -1617,7 +1702,11 @@ async fn handle_blob_upload(args: BlobUploadArgs, client: &AffineClient) -> Resu
                 "setBlob",
                 json!({ "workspaceId": args.workspace_id }),
                 "blob",
-                &args.file,
+                UploadFile {
+                    path: &args.file,
+                    name: Some(&key),
+                    mime: Some(&mime),
+                },
             )
             .await?;
         return print_json_pretty(&data);
@@ -1976,19 +2065,34 @@ fn print_doc_table(value: &Value) -> Result<()> {
         .clamp(8, 24);
     let title_w = nodes
         .iter()
-        .map(|n| n.get("title").and_then(Value::as_str).map(|s| s.trim().len()).unwrap_or(0))
+        .map(|n| {
+            n.get("title")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().len())
+                .unwrap_or(0)
+        })
         .max()
         .unwrap_or(5)
         .clamp(10, 60);
     let summary_w = nodes
         .iter()
-        .map(|n| n.get("summary").and_then(Value::as_str).map(|s| s.trim().len()).unwrap_or(0))
+        .map(|n| {
+            n.get("summary")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().len())
+                .unwrap_or(0)
+        })
         .max()
         .unwrap_or(7)
         .clamp(8, 80);
     let updated_w = nodes
         .iter()
-        .map(|n| n.get("updatedAt").and_then(Value::as_str).unwrap_or("").len())
+        .map(|n| {
+            n.get("updatedAt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .len()
+        })
         .max()
         .unwrap_or(7)
         .clamp(10, 20);
@@ -2015,8 +2119,16 @@ fn print_doc_table(value: &Value) -> Result<()> {
 
     for node in &nodes {
         let id = node.get("id").and_then(Value::as_str).unwrap_or("");
-        let title = node.get("title").and_then(Value::as_str).map(|s| s.trim()).unwrap_or("");
-        let summary = node.get("summary").and_then(Value::as_str).map(|s| s.trim()).unwrap_or("");
+        let title = node
+            .get("title")
+            .and_then(Value::as_str)
+            .map(|s| s.trim())
+            .unwrap_or("");
+        let summary = node
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(|s| s.trim())
+            .unwrap_or("");
         let updated = node.get("updatedAt").and_then(Value::as_str).unwrap_or("");
 
         println!(
@@ -2072,6 +2184,38 @@ fn urlencoding_encode(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blob_keys_may_start_with_a_hyphen() {
+        let key = "-N8vit85IfD4z9x__LQG-BVXzZL6kKTaUDfwMbx5-PY=";
+        for args in [
+            vec!["affine-cli", "blob", "download", "ws", key, "--output", "f"],
+            vec!["affine-cli", "blob", "head", "ws", key],
+            vec!["affine-cli", "blob", "delete", "ws", key, "--permanently"],
+            vec![
+                "affine-cli",
+                "blob",
+                "abort-upload",
+                "ws",
+                key,
+                "--upload-id",
+                "u",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            let parsed = match cli.command {
+                Command::Blob(command) => match command {
+                    BlobCommand::Download { key, .. }
+                    | BlobCommand::Head { key, .. }
+                    | BlobCommand::Delete { key, .. }
+                    | BlobCommand::AbortUpload { key, .. } => key,
+                    other => panic!("unexpected {other:?}"),
+                },
+                other => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(parsed, key);
+        }
+    }
 
     #[test]
     fn search_hits_map_without_projection_fields() {

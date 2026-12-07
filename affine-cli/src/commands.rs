@@ -488,14 +488,31 @@ fn titled(g: &docs::Graph, ids: Vec<String>) -> Vec<Value> {
 
 async fn handle_history(command: HistoryCommand, client: &AffineClient) -> Result<Value> {
     match command {
-        HistoryCommand::List { workspace_id, doc_id, take, before } => {
+        HistoryCommand::List {
+            workspace_id,
+            doc_id,
+            take,
+            before,
+        } => {
             client
-                .graphql(queries::LIST_HISTORIES_QUERY, Some("listHistories"), history_list_vars(&workspace_id, &doc_id, take, before.as_deref()))
+                .graphql(
+                    queries::LIST_HISTORIES_QUERY,
+                    Some("listHistories"),
+                    history_list_vars(&workspace_id, &doc_id, take, before.as_deref()),
+                )
                 .await
         }
-        HistoryCommand::Recover { workspace_id, doc_id, timestamp } => {
+        HistoryCommand::Recover {
+            workspace_id,
+            doc_id,
+            timestamp,
+        } => {
             client
-                .graphql(queries::RECOVER_DOC_QUERY, Some("recoverDoc"), json!({ "workspaceId": workspace_id, "guid": doc_id, "timestamp": timestamp }))
+                .graphql(
+                    queries::RECOVER_DOC_QUERY,
+                    Some("recoverDoc"),
+                    json!({ "workspaceId": workspace_id, "guid": doc_id, "timestamp": timestamp }),
+                )
                 .await
         }
     }
@@ -2091,7 +2108,10 @@ mod tests {
     fn history_list_omits_unset_before() {
         let v = history_list_vars("w", "d", 5, None);
         assert!(v.get("before").is_none());
-        assert_eq!(history_list_vars("w", "d", 5, Some("2026-12-01T00:00:00Z"))["before"], "2026-12-01T00:00:00Z");
+        assert_eq!(
+            history_list_vars("w", "d", 5, Some("2026-12-01T00:00:00Z"))["before"],
+            "2026-12-01T00:00:00Z"
+        );
     }
 
     #[test]

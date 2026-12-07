@@ -185,7 +185,7 @@ $AFFINE_CLI graphql --query '{ __type(name:"WorkspaceType") { fields { name args
 
 6. **`blob upload --mode presigned|multipart` may be downgraded.** On self-hosted servers without object storage, `createBlobUpload` returns `method: "GRAPHQL"`. `--mode auto` falls back transparently; explicit `--mode presigned` or `--mode multipart` errors out with a clear message saying to use `auto` or `graphql`. Default to `--mode auto`.
 
-7. **`blob upload` key = filename.** The legacy GraphQL upload path picks the blob key from the multipart filename, not from `--key`. If you need a specific key, use `--mode presigned` (where supported) or rename the file on disk first.
+7. **`blob upload` key = `--key`, else the filename.** The GraphQL path sends `--key` as the multipart filename, which AFFiNE uses as the blob key; `--mime` sets the part's content type.
 
 8. **Rate limits.** Default is 120 req / 60 s; sensitive endpoints are stricter. When iterating over many docs, add a small sleep or batch through `doc recent`/`doc search` instead of hammering `doc get`.
 
