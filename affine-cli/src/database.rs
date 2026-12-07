@@ -23,7 +23,7 @@ use yrs::{
 };
 
 use crate::blocks::{self, RichText};
-use crate::error::CliError;
+use crate::error::{CliError, ErrorCode};
 use crate::fail;
 use crate::ydoc::{self, Delta, order};
 
@@ -160,12 +160,32 @@ fn push_view(
     id
 }
 
+/// How a database view lays out rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Table,
+    Kanban,
+}
+
+impl ViewMode {
+    pub fn from_kanban(kanban: bool) -> Self {
+        if kanban { Self::Kanban } else { Self::Table }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Table => "table",
+            Self::Kanban => "kanban",
+        }
+    }
+}
+
 /// Create a database block with a Title column (and a Status column for kanban).
 pub fn create_database(
     txn: &mut TransactionMut,
     blocks_map: &MapRef,
     title: &str,
-    kanban: bool,
+    mode: ViewMode,
 ) -> String {
     let (id, b) = blocks::new_block(txn, blocks_map, "affine:database");
     ydoc::set_text(txn, &b, "prop:title", &[Delta::plain(title)]);
@@ -174,7 +194,7 @@ pub fn create_database(
     let title_col = push_column(txn, &columns, "Title", "title", 320, &[]);
     let mut view_cols = vec![(title_col.clone(), 320)];
     let mut group = None;
-    if kanban {
+    if mode == ViewMode::Kanban {
         let status = push_column(
             txn,
             &columns,
@@ -191,11 +211,11 @@ pub fn create_database(
         group = Some(status);
     }
     let views = ydoc::new_array(txn, &b, "prop:views");
-    let (name, mode) = if kanban {
-        ("Kanban View", "kanban")
-    } else {
-        ("Table View", "table")
+    let name = match mode {
+        ViewMode::Kanban => "Kanban View",
+        ViewMode::Table => "Table View",
     };
+    let mode = mode.as_str();
     push_view(
         txn,
         &views,
@@ -230,7 +250,7 @@ pub fn require_database<T: ReadTxn>(txn: &T, blocks_map: &MapRef, id: &str) -> R
     let b = blocks::require_block(txn, blocks_map, id)?;
     if blocks::flavour(txn, &b) != "affine:database" {
         fail!(
-            "not_a_database",
+            NotADatabase,
             "block {id} is {}, not a database",
             blocks::flavour(txn, &b)
         );
@@ -320,7 +340,7 @@ pub fn resolve_column(cols: &[Column], key: &str) -> Result<Column> {
     match matches.as_slice() {
         [one] => Ok((*one).clone()),
         [] => Err(
-            CliError::new("column_not_found", format!("no column {key:?}"))
+            CliError::new(ErrorCode::ColumnNotFound, format!("no column {key:?}"))
                 .guidance(format!(
                     "Available columns: {}",
                     cols.iter()
@@ -331,7 +351,7 @@ pub fn resolve_column(cols: &[Column], key: &str) -> Result<Column> {
                 .into(),
         ),
         _ => fail!(
-            "column_ambiguous",
+            ColumnAmbiguous,
             "several columns are named {key:?}; use the column id"
         ),
     }
@@ -447,7 +467,7 @@ pub fn add_column(
 ) -> Result<String> {
     if !COLUMN_TYPES.contains(&kind) {
         fail!(
-            "invalid_arguments",
+            InvalidArguments,
             "column type must be one of {}",
             COLUMN_TYPES.join(", ")
         );
@@ -458,7 +478,7 @@ pub fn add_column(
     {
         if existing.kind != kind {
             fail!(
-                "column_exists",
+                ColumnExists,
                 "column {name:?} already exists with type {}",
                 existing.kind
             );
@@ -499,11 +519,11 @@ pub fn update_column(
 ) -> Result<Column> {
     let col = resolve_column(&columns(txn, db), column)?;
     let Some(m) = column_map(txn, db, &col.id) else {
-        fail!("column_not_found", "column {column} not found");
+        fail!(ColumnNotFound, "column {column} not found");
     };
     if let Some(name) = &update.name {
         if col.kind == "title" && name.trim().is_empty() {
-            fail!("invalid_arguments", "column name must not be empty");
+            fail!(InvalidArguments, "column name must not be empty");
         }
         ydoc::set_str(txn, &m, "name", name);
     }
@@ -512,7 +532,7 @@ pub fn update_column(
     }
     if let Some(labels) = &update.options {
         if col.kind != "select" && col.kind != "multi-select" {
-            fail!("unsupported_edit", "only select columns have options");
+            fail!(UnsupportedEdit, "only select columns have options");
         }
         let data = ydoc::ensure_map(txn, &m, "data");
         // Keep ids of options whose label survives so existing cells stay valid.
@@ -540,7 +560,7 @@ pub fn update_column(
 pub fn delete_column(txn: &mut TransactionMut, db: &MapRef, column: &str) -> Result<Column> {
     let col = resolve_column(&columns(txn, db), column)?;
     if col.kind == "title" {
-        fail!("unsupported_edit", "the title column cannot be deleted");
+        fail!(UnsupportedEdit, "the title column cannot be deleted");
     }
     if let Some(cols) = ydoc::get_array(txn, db, "prop:columns")
         && let Some((i, _)) = column_maps(txn, db)
@@ -611,13 +631,13 @@ fn select_option_id(
     }
     if !create {
         fail!(
-            "option_not_found",
+            OptionNotFound,
             "column {} has no option {label:?}",
             col.name
         );
     }
     let m = column_map(txn, db, &col.id)
-        .ok_or_else(|| CliError::new("column_not_found", col.name.clone()))?;
+        .ok_or_else(|| CliError::new(ErrorCode::ColumnNotFound, col.name.clone()))?;
     let data = ydoc::ensure_map(txn, &m, "data");
     let opts = ydoc::ensure_array(txn, &data, "options");
     Ok(add_option(txn, &opts, label))
@@ -642,7 +662,7 @@ fn write_cell(
             match n {
                 Some(n) => Any::from(n),
                 None => fail!(
-                    "invalid_cell_value",
+                    InvalidCellValue,
                     "column {}: expected a number, got {value}",
                     col.name
                 ),
@@ -663,7 +683,7 @@ fn write_cell(
             match ms {
                 Some(ms) => Any::from(ms),
                 None => fail!(
-                    "invalid_cell_value",
+                    InvalidCellValue,
                     "column {}: expected a timestamp or YYYY-MM-DD, got {value}",
                     col.name
                 ),
@@ -826,7 +846,7 @@ pub fn update_row(
 ) -> Result<()> {
     let db = require_database(txn, blocks_map, db_id)?;
     if !blocks::children(txn, &db).iter().any(|r| r == row_id) {
-        fail!("row_not_found", "row {row_id} is not in database {db_id}");
+        fail!(RowNotFound, "row {row_id} is not in database {db_id}");
     }
     let mut title = title.map(str::to_owned);
     let row_cells = row_cells_map(txn, &db, row_id);
@@ -866,7 +886,7 @@ pub fn delete_row(
 ) -> Result<()> {
     let db = require_database(txn, blocks_map, db_id)?;
     if !blocks::children(txn, &db).iter().any(|r| r == row_id) {
-        fail!("row_not_found", "row {row_id} is not in database {db_id}");
+        fail!(RowNotFound, "row {row_id} is not in database {db_id}");
     }
     blocks::delete_subtree(txn, blocks_map, row_id);
     if let Some(cells) = ydoc::get_map(txn, &db, "prop:cells") {
@@ -907,9 +927,9 @@ fn resolve_view<T: ReadTxn>(txn: &T, db: &MapRef, view: &str) -> Result<(u32, Ma
         .collect();
     match named.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => fail!("view_not_found", "no view {view:?}"),
+        [] => fail!(ViewNotFound, "no view {view:?}"),
         _ => fail!(
-            "view_ambiguous",
+            ViewAmbiguous,
             "several views are named {view:?}; use the view id"
         ),
     }
@@ -919,7 +939,7 @@ pub fn add_view(
     txn: &mut TransactionMut,
     db: &MapRef,
     name: &str,
-    kanban: bool,
+    mode: ViewMode,
     group_by: Option<&str>,
 ) -> Result<String> {
     let cols = columns(txn, db);
@@ -927,20 +947,20 @@ pub fn add_view(
         .iter()
         .find(|c| c.kind == "title")
         .map(|c| c.id.clone());
-    let group = if kanban {
+    let group = if mode == ViewMode::Kanban {
         let col = match group_by {
             Some(g) => resolve_column(&cols, g)?,
             None => match cols.iter().find(|c| c.kind == "select") {
                 Some(c) => c.clone(),
                 None => fail!(
-                    "invalid_arguments",
+                    InvalidArguments,
                     "a kanban view needs a select column to group by; add one first"
                 ),
             },
         };
         if col.kind != "select" {
             fail!(
-                "invalid_arguments",
+                InvalidArguments,
                 "kanban views group by a select column, {} is {}",
                 col.name,
                 col.kind
@@ -959,7 +979,7 @@ pub fn add_view(
         txn,
         &views,
         name,
-        if kanban { "kanban" } else { "table" },
+        mode.as_str(),
         &view_cols,
         title_col.as_deref(),
         group.as_deref(),
@@ -1008,7 +1028,7 @@ pub fn update_view(
         let col = resolve_column(&cols, g)?;
         if col.kind != "select" {
             fail!(
-                "invalid_arguments",
+                InvalidArguments,
                 "views group by a select column, {} is {}",
                 col.name,
                 col.kind
@@ -1026,7 +1046,7 @@ pub fn update_view(
 
 pub fn delete_view(txn: &mut TransactionMut, db: &MapRef, view: &str) -> Result<()> {
     if view_maps(txn, db).len() <= 1 {
-        fail!("unsupported_edit", "a database needs at least one view");
+        fail!(UnsupportedEdit, "a database needs at least one view");
     }
     let (i, _) = resolve_view(txn, db, view)?;
     if let Some(views) = ydoc::get_array(txn, db, "prop:views") {
@@ -1111,7 +1131,7 @@ pub fn require_table<T: ReadTxn>(txn: &T, blocks_map: &MapRef, id: &str) -> Resu
     let b = blocks::require_block(txn, blocks_map, id)?;
     if blocks::flavour(txn, &b) != "affine:table" {
         fail!(
-            "not_a_table",
+            NotATable,
             "block {id} is {}, not a table",
             blocks::flavour(txn, &b)
         );
@@ -1240,7 +1260,7 @@ pub fn set_table_cell(
     let data = read_table(txn, b);
     let (Some(rid), Some(cid)) = (data.row_ids.get(row), data.column_ids.get(col)) else {
         fail!(
-            "cell_out_of_range",
+            CellOutOfRange,
             "table is {}x{}, no cell at row {row}, column {col}",
             data.row_ids.len(),
             data.column_ids.len()
@@ -1264,10 +1284,10 @@ fn remove_prefixed(txn: &mut TransactionMut, b: &MapRef, matches: impl Fn(&str) 
 pub fn delete_table_row(txn: &mut TransactionMut, b: &MapRef, row: usize) -> Result<String> {
     let data = read_table(txn, b);
     if data.row_ids.len() <= 1 {
-        fail!("unsupported_edit", "a table needs at least one row");
+        fail!(UnsupportedEdit, "a table needs at least one row");
     }
     let Some(rid) = data.row_ids.get(row).cloned() else {
-        fail!("cell_out_of_range", "table has {} rows", data.row_ids.len());
+        fail!(CellOutOfRange, "table has {} rows", data.row_ids.len());
     };
     let rows_prefix = format!("prop:rows.{rid}.");
     let cells_prefix = format!("prop:cells.{rid}:");
@@ -1280,11 +1300,11 @@ pub fn delete_table_row(txn: &mut TransactionMut, b: &MapRef, row: usize) -> Res
 pub fn delete_table_column(txn: &mut TransactionMut, b: &MapRef, col: usize) -> Result<String> {
     let data = read_table(txn, b);
     if data.column_ids.len() <= 1 {
-        fail!("unsupported_edit", "a table needs at least one column");
+        fail!(UnsupportedEdit, "a table needs at least one column");
     }
     let Some(cid) = data.column_ids.get(col).cloned() else {
         fail!(
-            "cell_out_of_range",
+            CellOutOfRange,
             "table has {} columns",
             data.column_ids.len()
         );
@@ -1305,7 +1325,7 @@ pub fn set_table_column_widths(
     let data = read_table(txn, b);
     if widths.len() > data.column_ids.len() {
         fail!(
-            "invalid_arguments",
+            InvalidArguments,
             "table has {} columns, got {} widths",
             data.column_ids.len(),
             widths.len()
@@ -1380,7 +1400,7 @@ mod tests {
         assert_eq!(r["cells"]["Title"], "Shipped");
         assert!(r["cells"]["Points"].is_null());
 
-        add_view(&mut txn, &db, "Board", true, Some("Status")).unwrap();
+        add_view(&mut txn, &db, "Board", ViewMode::Kanban, Some("Status")).unwrap();
         update_view(
             &mut txn,
             &db,

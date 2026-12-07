@@ -11,7 +11,7 @@ use yrs::{
 
 use crate::blocks::{self, BlockSpec, Placement, RichText};
 use crate::client::AffineClient;
-use crate::error::CliError;
+use crate::error::{CliError, ErrorCode};
 use crate::fail;
 use crate::markdown;
 use crate::meta;
@@ -28,10 +28,7 @@ pub async fn current_user_id(client: &AffineClient) -> Result<String> {
         .await?;
     match data["currentUser"]["id"].as_str() {
         Some(id) if !id.is_empty() => Ok(id.to_owned()),
-        _ => fail!(
-            "auth_required",
-            "could not resolve the signed-in AFFiNE user"
-        ),
+        _ => fail!(AuthRequired, "could not resolve the signed-in AFFiNE user"),
     }
 }
 
@@ -57,7 +54,7 @@ fn require_parse(md: &str, strict: bool) -> Result<markdown::ParseResult> {
     let parsed = markdown::parse(md);
     if strict && parsed.lossy {
         return Err(CliError::new(
-            "markdown_lossy",
+            ErrorCode::MarkdownLossy,
             "the Markdown uses features AFFiNE blocks cannot hold",
         )
         .guidance(format!(
@@ -130,14 +127,14 @@ pub async fn create(client: &AffineClient, session: &mut Session, input: NewDoc)
         .await
         .map_err(|e| {
             partial(
-                e,
+                &e,
                 &doc_id,
                 "the content was saved but the page could not be registered",
             )
         })?;
     set_creator(session, &doc_id, &creator).await.map_err(|e| {
         partial(
-            e,
+            &e,
             &doc_id,
             "the doc was created but its creator could not be recorded",
         )
@@ -152,7 +149,9 @@ pub async fn create(client: &AffineClient, session: &mut Session, input: NewDoc)
     }
     let mut folder_node = None;
     if let Some(folder) = &input.folder {
-        match crate::organize::add_link(session, folder, "doc", &doc_id).await {
+        match crate::organize::add_link(session, folder, crate::organize::NodeKind::Doc, &doc_id)
+            .await
+        {
             Ok(node) => folder_node = Some(node),
             Err(e) => warnings.push(format!(
                 "created, but adding to folder {folder} failed: {e:#}"
@@ -172,8 +171,8 @@ pub async fn create(client: &AffineClient, session: &mut Session, input: NewDoc)
     }))
 }
 
-fn partial(err: anyhow::Error, doc_id: &str, what: &str) -> anyhow::Error {
-    CliError::new("doc_create_partial", format!("{what}: {err:#}"))
+fn partial(err: &anyhow::Error, doc_id: &str, what: &str) -> anyhow::Error {
+    CliError::new(ErrorCode::DocCreatePartial, format!("{what}: {err:#}"))
         .guidance(format!(
             "Document {doc_id} exists. Read it before retrying; do not create it again or you will get a duplicate."
         ))
@@ -231,10 +230,7 @@ pub async fn read(session: &mut Session, doc_id: &str) -> Result<Value> {
     let doc = session.load_required(doc_id).await?;
     let bm = doc.blocks();
     let txn = doc.doc.transact();
-    let blocks: Vec<Value> = blocks::ordered_ids(&txn, &bm)
-        .into_iter()
-        .filter_map(|id| blocks::snapshot(&txn, &bm, &id))
-        .collect();
+    let blocks = blocks::snapshot_all(&txn, &bm);
     drop(txn);
     Ok(json!({
         "docId": doc_id,
@@ -299,7 +295,7 @@ pub async fn replace_markdown(
     let parsed = require_parse(md, strict)?;
     if parsed.blocks.is_empty() && !allow_empty {
         return Err(CliError::new(
-            "markdown_empty",
+            ErrorCode::MarkdownEmpty,
             "the Markdown produced no blocks; refusing to clear the document",
         )
         .guidance("Pass --allow-empty to clear it on purpose.")
@@ -311,10 +307,7 @@ pub async fn replace_markdown(
             let mut txn = doc.doc.transact_mut();
             let note = blocks::ensure_note(&mut txn, &bm)?;
             let note_b = blocks::require_block(&txn, &bm, &note)?;
-            let mut removed = 0;
-            for child in blocks::children(&txn, &note_b) {
-                removed += blocks::delete_subtree(&mut txn, &bm, &child).len();
-            }
+            let removed = blocks::delete_children(&mut txn, &bm, &note_b);
             let ids = blocks::insert(
                 &mut txn,
                 &bm,
@@ -342,7 +335,7 @@ pub async fn append(
     warnings: Vec<String>,
 ) -> Result<Value> {
     if specs.is_empty() {
-        fail!("invalid_arguments", "nothing to insert");
+        fail!(InvalidArguments, "nothing to insert");
     }
     let (ids, _) = session
         .update_page(doc_id, |doc| {
@@ -412,7 +405,7 @@ pub async fn append_to_section(
                     )?;
                     (kids.len() + 1, h)
                 }
-                None => fail!("section_not_found", "no heading titled {heading:?}"),
+                None => fail!(SectionNotFound, "no heading titled {heading:?}"),
             };
             all.extend(blocks::insert(
                 &mut txn,
@@ -559,19 +552,19 @@ pub async fn move_doc(
     new_parent: Option<&str>,
 ) -> Result<Value> {
     if new_parent == Some(doc_id) {
-        fail!("invalid_arguments", "a document cannot be its own parent");
+        fail!(InvalidArguments, "a document cannot be its own parent");
     }
     let g = graph(session, false).await?;
     if !g.pages.iter().any(|p| p.id == doc_id) {
         fail!(
-            "doc_not_found",
+            DocNotFound,
             "document {doc_id} is not a live page in this workspace"
         );
     }
     if let Some(p) = new_parent {
         if !g.pages.iter().any(|x| x.id == p) {
             fail!(
-                "doc_not_found",
+                DocNotFound,
                 "parent document {p} is not a live page in this workspace"
             );
         }
@@ -581,7 +574,7 @@ pub async fn move_doc(
         while let Some(c) = stack.pop() {
             if c == p {
                 fail!(
-                    "invalid_arguments",
+                    InvalidArguments,
                     "{p} is inside {doc_id}'s subtree; moving there would create a cycle"
                 );
             }
@@ -620,7 +613,7 @@ pub async fn delete(session: &mut Session, doc_id: &str) -> Result<Value> {
     session.writable()?;
     if doc_id == session.workspace_id {
         fail!(
-            "invalid_arguments",
+            InvalidArguments,
             "the workspace root document cannot be deleted; delete the workspace instead"
         );
     }
@@ -816,7 +809,7 @@ pub async fn instantiate(
         .await
         .map_err(|e| {
             partial(
-                e,
+                &e,
                 &doc_id,
                 "the content was saved but the page could not be registered",
             )
@@ -847,7 +840,7 @@ pub fn page_kind_markdown(kind: &str) -> Result<&'static str> {
         "spec" => "## Context\n\n## Goals\n\n## Non-Goals\n\n## Proposal\n\n## Open Questions\n",
         "wiki" => "## Summary\n\n## Details\n\n## Related Resources\n",
         other => fail!(
-            "invalid_arguments",
+            InvalidArguments,
             "unknown page kind {other}; use meeting-notes, project-hub, spec or wiki"
         ),
     })

@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 use yrs::{Any, Array, ArrayRef, Map, MapPrelim, MapRef, Out, ReadTxn, Transact, TransactionMut};
 
-use crate::error::CliError;
+use crate::error::{CliError, ErrorCode};
 use crate::fail;
 use crate::ydoc::{self, YDoc};
 
@@ -110,7 +110,7 @@ pub fn require_page(root: &YDoc, doc_id: &str) -> Result<PageEntry> {
     match find_page(root, doc_id) {
         Some(p) => Ok(p),
         None => fail!(
-            "doc_not_found",
+            DocNotFound,
             "document {doc_id} is not registered in this workspace"
         ),
     }
@@ -168,7 +168,7 @@ pub fn set_page_title(root: &YDoc, doc_id: &str, title: &str) -> Result<()> {
     let mut txn = root.doc.transact_mut();
     let Some((_, page)) = page_map(&txn, &meta, doc_id) else {
         fail!(
-            "doc_not_found",
+            DocNotFound,
             "document {doc_id} is not registered in this workspace"
         );
     };
@@ -176,13 +176,22 @@ pub fn set_page_title(root: &YDoc, doc_id: &str, title: &str) -> Result<()> {
     Ok(())
 }
 
-/// Set AFFiNE's recoverable trash flag. Returns whether anything changed.
-pub fn set_trash(root: &YDoc, doc_id: &str, in_trash: bool) -> Result<bool> {
+/// Move a doc to AFFiNE's recoverable trash. Returns whether anything changed.
+pub fn trash(root: &YDoc, doc_id: &str) -> Result<bool> {
+    set_trash(root, doc_id, true)
+}
+
+/// Take a doc out of the trash. Returns whether anything changed.
+pub fn restore(root: &YDoc, doc_id: &str) -> Result<bool> {
+    set_trash(root, doc_id, false)
+}
+
+fn set_trash(root: &YDoc, doc_id: &str, in_trash: bool) -> Result<bool> {
     let meta = root.map("meta");
     let mut txn = root.doc.transact_mut();
     let Some((_, page)) = page_map(&txn, &meta, doc_id) else {
         fail!(
-            "doc_not_found",
+            DocNotFound,
             "document {doc_id} is not registered in this workspace"
         );
     };
@@ -269,9 +278,9 @@ pub fn resolve_tag(root: &YDoc, tag: &str) -> Result<TagOption> {
         .collect();
     match matches.as_slice() {
         [one] => Ok((*one).clone()),
-        [] => fail!("tag_not_found", "no tag with id or name {tag:?}"),
+        [] => fail!(TagNotFound, "no tag with id or name {tag:?}"),
         _ => Err(CliError::new(
-            "tag_ambiguous",
+            ErrorCode::TagAmbiguous,
             format!("{} tags are named {tag:?}", matches.len()),
         )
         .guidance("Pass the tag id instead of its name.")
@@ -283,7 +292,7 @@ pub fn resolve_tag(root: &YDoc, tag: &str) -> Result<TagOption> {
 pub fn create_tag(root: &YDoc, name: &str, color: Option<&str>) -> Result<(TagOption, bool)> {
     let name = name.trim();
     if name.is_empty() {
-        fail!("invalid_arguments", "tag name must not be empty");
+        fail!(InvalidArguments, "tag name must not be empty");
     }
     let existing = list_tags(root);
     if let Some(t) = existing
@@ -319,7 +328,7 @@ pub fn create_tag(root: &YDoc, name: &str, color: Option<&str>) -> Result<(TagOp
 fn page_tags(txn: &mut TransactionMut, meta: &MapRef, doc_id: &str) -> Result<ArrayRef> {
     let Some((_, page)) = page_map(txn, meta, doc_id) else {
         fail!(
-            "doc_not_found",
+            DocNotFound,
             "document {doc_id} is not registered in this workspace"
         );
     };

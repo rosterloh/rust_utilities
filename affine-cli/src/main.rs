@@ -14,6 +14,7 @@ mod surface;
 mod sync;
 mod ydoc;
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -523,7 +524,7 @@ async fn run() -> Result<()> {
     let mut config = ConfigFile::load(&config_path)?;
 
     match cli.command {
-        Command::Config(command) => handle_config(command, &config_path, &mut config),
+        Command::Config(command) => handle_config(&command, &config_path, &mut config),
         Command::Auth(command) => {
             handle_auth(command, &cli_context, &config_path, &mut config).await
         }
@@ -655,7 +656,7 @@ struct CliContext {
 }
 
 fn handle_config(
-    command: ConfigCommand,
+    command: &ConfigCommand,
     config_path: &Path,
     config: &mut ConfigFile,
 ) -> Result<()> {
@@ -925,7 +926,7 @@ async fn handle_workspace(command: WorkspaceCommand, client: &AffineClient) -> R
         WorkspaceCommand::Delete { id, confirm } => {
             if confirm != id {
                 return Err(error::CliError::new(
-                    "confirmation_mismatch",
+                    error::ErrorCode::ConfirmationMismatch,
                     "--confirm must repeat the workspace id to delete it",
                 )
                 .into());
@@ -1123,7 +1124,7 @@ async fn handle_doc(command: DocCommand, client: &AffineClient) -> Result<()> {
         } => {
             let mut session = sync::Session::open(client, &workspace_id).await?;
             let result = session
-                .update_root(|root| meta::set_trash(root, &doc_id, true))
+                .update_root(|root| meta::trash(root, &doc_id))
                 .await;
             session.close().await;
             let (changed, _) = result?;
@@ -1205,33 +1206,15 @@ async fn handle_doc_role(command: DocRoleCommand, client: &AffineClient) -> Resu
 
 /// Helper: navigate the mutable workspace doc container (docs or recentlyUpdatedDocs).
 fn find_doc_edges_mut(value: &mut Value) -> Option<&mut Vec<Value>> {
-    let paths: &[&[&str]] = &[
-        &["data", "workspace", "docs"],
-        &["data", "workspace", "recentlyUpdatedDocs"],
-        &["workspace", "docs"],
-        &["workspace", "recentlyUpdatedDocs"],
+    const PATHS: [&str; 4] = [
+        "/data/workspace/docs/edges",
+        "/data/workspace/recentlyUpdatedDocs/edges",
+        "/workspace/docs/edges",
+        "/workspace/recentlyUpdatedDocs/edges",
     ];
-
-    for path in paths {
-        let ptr: *mut Value = value;
-        let mut current = ptr;
-        let mut ok = true;
-        for key in *path {
-            unsafe {
-                match (*current).get_mut(key) {
-                    Some(child) => current = child as *mut Value,
-                    None => { ok = false; break; }
-                }
-            }
-        }
-        if !ok { continue; }
-        unsafe {
-            if let Some(edges) = (*current).get_mut("edges").and_then(|e| e.as_array_mut()) {
-                return Some(edges);
-            }
-        }
-    }
-    None
+    // Find the path with a shared borrow first, so the mutable borrow is taken once.
+    let path = PATHS.into_iter().find(|p| value.pointer(p).is_some_and(Value::is_array))?;
+    value.pointer_mut(path)?.as_array_mut()
 }
 
 /// Fetch all docs via cursor-based pagination. When `is_recent` is Some(true),
@@ -1348,14 +1331,14 @@ async fn resolve_doc_list_titles(
             .await
             .ok();
 
-        if let Some(fetched) = fetched {
-            if let Some(doc) = fetched.get("workspace").and_then(|w| w.get("doc")) {
-                for field in ["title", "summary"] {
-                    if let Some(v) = doc.get(field) {
-                        if !v.is_null() {
-                            node[field] = v.clone();
-                        }
-                    }
+        if let Some(fetched) = fetched
+            && let Some(doc) = fetched.get("workspace").and_then(|w| w.get("doc"))
+        {
+            for field in ["title", "summary"] {
+                if let Some(v) = doc.get(field)
+                    && !v.is_null()
+                {
+                    node[field] = v.clone();
                 }
             }
         }
@@ -1487,7 +1470,7 @@ async fn handle_blob_upload(args: BlobUploadArgs, client: &AffineClient) -> Resu
     let key = args
         .key
         .clone()
-        .or(file_name_default.clone())
+        .or(file_name_default)
         .ok_or_else(|| anyhow!("unable to derive a blob key; pass --key"))?;
 
     let mode = resolve_upload_mode(&args.mode, size);
@@ -1655,7 +1638,7 @@ async fn upload_multipart(
                 part.get("partNumber").and_then(Value::as_i64),
                 part.get("etag").and_then(Value::as_str),
             ) {
-                already_uploaded.insert(n as i64, e.to_owned());
+                already_uploaded.insert(n, e.to_owned());
             }
         }
     }
@@ -1908,29 +1891,25 @@ fn print_doc_table(value: &Value) -> Result<()> {
         .map(|n| n.get("id").and_then(Value::as_str).unwrap_or("").len())
         .max()
         .unwrap_or(4)
-        .max(8)
-        .min(24);
+        .clamp(8, 24);
     let title_w = nodes
         .iter()
         .map(|n| n.get("title").and_then(Value::as_str).map(|s| s.trim().len()).unwrap_or(0))
         .max()
         .unwrap_or(5)
-        .max(10)
-        .min(60);
+        .clamp(10, 60);
     let summary_w = nodes
         .iter()
         .map(|n| n.get("summary").and_then(Value::as_str).map(|s| s.trim().len()).unwrap_or(0))
         .max()
         .unwrap_or(7)
-        .max(8)
-        .min(80);
+        .clamp(8, 80);
     let updated_w = nodes
         .iter()
         .map(|n| n.get("updatedAt").and_then(Value::as_str).unwrap_or("").len())
         .max()
         .unwrap_or(7)
-        .max(10)
-        .min(20);
+        .clamp(10, 20);
 
     let sep = format!(
         "{}{}{}{}",
@@ -2000,7 +1979,9 @@ fn urlencoding_encode(value: &str) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(byte as char);
             }
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                let _ = write!(out, "%{byte:02X}");
+            }
         }
     }
     out

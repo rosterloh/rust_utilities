@@ -20,7 +20,7 @@ use serde_json::{Map as JsonMap, Value, json};
 use yrs::{Any, Map, MapPrelim, MapRef, Out, ReadTxn, TransactionMut};
 
 use crate::blocks::{self, DEFAULT_NOTE_XYWH};
-use crate::error::CliError;
+use crate::error::{CliError, ErrorCode};
 use crate::fail;
 use crate::ydoc::{self, Delta, order};
 
@@ -203,11 +203,11 @@ pub fn add_element(
             let target = end("targetId", "targetPosition");
             for (label, e) in [("source", &source), ("target", &target)] {
                 if e.as_object().is_none_or(|m| m.is_empty()) {
-                    fail!("invalid_arguments", "connector needs {label}Id or {label}Position");
+                    fail!(InvalidArguments, "connector needs {label}Id or {label}Position");
                 }
                 if let Some(eid) = e["id"].as_str()
                     && element_map(txn, &values, eid).is_none() && blocks::block(txn, blocks_map, eid).is_none() {
-                        fail!("element_not_found", "connector {label} {eid} does not exist");
+                        fail!(ElementNotFound, "connector {label} {eid} does not exist");
                     }
             }
             json!({
@@ -229,16 +229,16 @@ pub fn add_element(
         "group" => {
             let kids: Vec<&str> = input.get("children").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             if kids.is_empty() {
-                fail!("invalid_arguments", "a group needs children");
+                fail!(InvalidArguments, "a group needs children");
             }
             for k in &kids {
                 if element_map(txn, &values, k).is_none() && blocks::block(txn, blocks_map, k).is_none() {
-                    fail!("element_not_found", "group child {k} does not exist");
+                    fail!(ElementNotFound, "group child {k} does not exist");
                 }
             }
             json!({ "children": kids, "title": input.get("title").and_then(Value::as_str).unwrap_or("") })
         }
-        other => fail!("invalid_arguments", "surface element type must be shape, connector, text or group, not {other}"),
+        other => fail!(InvalidArguments, "surface element type must be shape, connector, text or group, not {other}"),
     }
     .as_object()
     .cloned()
@@ -279,15 +279,15 @@ pub fn update_element(
     input: &JsonMap<String, Value>,
 ) -> Result<Value> {
     let Some(values) = elements_value_map(txn, blocks_map) else {
-        fail!("element_not_found", "document has no surface elements");
+        fail!(ElementNotFound, "document has no surface elements");
     };
     let Some(el) = element_map(txn, &values, id) else {
-        fail!("element_not_found", "surface element {id} does not exist");
+        fail!(ElementNotFound, "surface element {id} does not exist");
     };
     let mut fields = input.clone();
     for k in ["type", "id", "seed"] {
         if fields.remove(k).is_some() {
-            fail!("unsupported_edit", "{k} cannot be changed");
+            fail!(UnsupportedEdit, "{k} cannot be changed");
         }
     }
     let geo: Vec<_> = ["x", "y", "width", "height"]
@@ -320,10 +320,10 @@ pub fn delete_element(
     id: &str,
 ) -> Result<Vec<String>> {
     let Some(values) = elements_value_map(txn, blocks_map) else {
-        fail!("element_not_found", "document has no surface elements");
+        fail!(ElementNotFound, "document has no surface elements");
     };
     let Some(el) = element_map(txn, &values, id) else {
-        fail!("element_not_found", "surface element {id} does not exist");
+        fail!(ElementNotFound, "surface element {id} does not exist");
     };
     let mut doomed = vec![id.to_owned()];
     if ydoc::get_str(txn, &el, "type").as_deref() == Some("mindmap")
@@ -379,7 +379,7 @@ pub fn add_canvas_block(
     match kind {
         "note" => {
             let Some(page) = blocks::page_id(txn, blocks_map) else {
-                fail!("doc_malformed", "document has no affine:page block");
+                fail!(DocMalformed, "document has no affine:page block");
             };
             let page_b = blocks::require_block(txn, blocks_map, &page)?;
             let index = blocks::next_canvas_index(txn, blocks_map);
@@ -518,7 +518,7 @@ pub fn add_canvas_block(
             Ok(ids)
         }
         other => fail!(
-            "invalid_arguments",
+            InvalidArguments,
             "canvas block must be note, frame or edgeless_text, not {other}"
         ),
     }
@@ -576,7 +576,7 @@ pub fn update_canvas_block(
     let b = blocks::require_block(txn, blocks_map, id)?;
     let fl = blocks::flavour(txn, &b);
     if b.get(txn, "prop:xywh").is_none() {
-        fail!("unsupported_edit", "{fl} block {id} is not a canvas block");
+        fail!(UnsupportedEdit, "{fl} block {id} is not a canvas block");
     }
     let cur = ydoc::get_str(txn, &b, "prop:xywh")
         .and_then(|s| parse_xywh(&s))
@@ -598,7 +598,7 @@ pub fn update_canvas_block(
     }
     if let Some(title) = input.get("title").and_then(Value::as_str) {
         if fl != "affine:frame" {
-            fail!("unsupported_edit", "only frames have a title");
+            fail!(UnsupportedEdit, "only frames have a title");
         }
         match ydoc::get_text(txn, &b, "prop:title") {
             Some(t) => ydoc::replace_text(txn, &t, &[Delta::plain(title)]),
@@ -609,11 +609,11 @@ pub fn update_canvas_block(
     }
     if let Some(mode) = input.get("displayMode").and_then(Value::as_str) {
         if fl != "affine:note" {
-            fail!("unsupported_edit", "only notes have a display mode");
+            fail!(UnsupportedEdit, "only notes have a display mode");
         }
         if !matches!(mode, "both" | "doc" | "edgeless") {
             fail!(
-                "invalid_arguments",
+                InvalidArguments,
                 "displayMode must be both, doc or edgeless"
             );
         }
@@ -631,7 +631,7 @@ pub fn set_frame_children(
 ) -> Result<()> {
     let b = blocks::require_block(txn, blocks_map, frame)?;
     if blocks::flavour(txn, &b) != "affine:frame" {
-        fail!("not_a_frame", "block {frame} is not a frame");
+        fail!(NotAFrame, "block {frame} is not a frame");
     }
     let values = elements_value_map(txn, blocks_map);
     for c in children {
@@ -640,7 +640,7 @@ pub fn set_frame_children(
             .is_some_and(|v| element_map(txn, v, c).is_some())
             || blocks::block(txn, blocks_map, c).is_some();
         if !exists {
-            fail!("element_not_found", "frame child {c} does not exist");
+            fail!(ElementNotFound, "frame child {c} does not exist");
         }
     }
     let m = b.insert(txn, "prop:childElementIds", MapPrelim::default());
@@ -678,31 +678,28 @@ struct Tree {
 fn read_tree<T: ReadTxn>(txn: &T, values: &MapRef, mindmap_id: &str) -> Result<Tree> {
     let Some(map) = element_map(txn, values, mindmap_id) else {
         fail!(
-            "mindmap_not_found",
+            MindmapNotFound,
             "{mindmap_id} is not an element of this document"
         );
     };
     if ydoc::get_str(txn, &map, "type").as_deref() != Some("mindmap") {
-        fail!("mindmap_not_found", "{mindmap_id} is not a mindmap");
+        fail!(MindmapNotFound, "{mindmap_id} is not a mindmap");
     }
     let Some(details) = ydoc::get_map(txn, &map, "children") else {
-        fail!(
-            "mindmap_malformed",
-            "mindmap {mindmap_id} has no children map"
-        );
+        fail!(MindmapMalformed, "mindmap {mindmap_id} has no children map");
     };
     let mut nodes = HashMap::new();
     for (id, v) in details.iter(txn) {
         let d = ydoc::out_to_json(txn, &v);
         let Some(index) = d["index"].as_str() else {
-            fail!("mindmap_malformed", "node {id} has no index");
+            fail!(MindmapMalformed, "node {id} has no index");
         };
         let el = element_map(txn, values, id);
         if el
             .as_ref()
             .is_none_or(|e| ydoc::get_str(txn, e, "type").as_deref() != Some("shape"))
         {
-            fail!("mindmap_malformed", "node {id} is not a shape element");
+            fail!(MindmapMalformed, "node {id} is not a shape element");
         }
         nodes.insert(
             id.to_owned(),
@@ -722,7 +719,7 @@ fn read_tree<T: ReadTxn>(txn: &T, values: &MapRef, mindmap_id: &str) -> Result<T
         .collect();
     if roots.len() != 1 {
         fail!(
-            "mindmap_malformed",
+            MindmapMalformed,
             "mindmap {mindmap_id} must have exactly one root, found {}",
             roots.len()
         );
@@ -735,7 +732,7 @@ fn read_tree<T: ReadTxn>(txn: &T, values: &MapRef, mindmap_id: &str) -> Result<T
     for (p, _, c) in links {
         match nodes.get_mut(&p) {
             Some(parent) => parent.children.push(c),
-            None => fail!("mindmap_malformed", "node {c} has a missing parent {p}"),
+            None => fail!(MindmapMalformed, "node {c} has a missing parent {p}"),
         }
     }
     // Cycle check.
@@ -744,7 +741,7 @@ fn read_tree<T: ReadTxn>(txn: &T, values: &MapRef, mindmap_id: &str) -> Result<T
         let mut cur = Some(start.clone());
         while let Some(c) = cur {
             if !seen.insert(c.clone()) {
-                fail!("mindmap_malformed", "mindmap {mindmap_id} contains a cycle");
+                fail!(MindmapMalformed, "mindmap {mindmap_id} contains a cycle");
             }
             cur = nodes.get(&c).and_then(|n| n.parent.clone());
         }
@@ -965,7 +962,7 @@ fn layout_tree(txn: &mut TransactionMut, values: &MapRef, tree: &Tree) {
 
 fn add_node_shape(txn: &mut TransactionMut, blocks_map: &MapRef, label: &str) -> Result<String> {
     if label.trim().is_empty() {
-        fail!("invalid_arguments", "mindmap node text must not be blank");
+        fail!(InvalidArguments, "mindmap node text must not be blank");
     }
     let mut input = JsonMap::new();
     input.insert("text".into(), json!(label));
@@ -1006,7 +1003,11 @@ fn layout_code(layout: &str) -> Result<i64> {
         .find(|(n, _)| *n == layout)
         .map(|(_, c)| *c)
         .ok_or_else(|| {
-            CliError::new("invalid_arguments", "layout must be right, left or balance").into()
+            CliError::new(
+                ErrorCode::InvalidArguments,
+                "layout must be right, left or balance",
+            )
+            .into()
         })
 }
 
@@ -1021,7 +1022,7 @@ pub fn create_mindmap(
     y: f64,
 ) -> Result<(String, String)> {
     if !(1..=4).contains(&style) {
-        fail!("invalid_arguments", "mindmap style must be 1-4");
+        fail!(InvalidArguments, "mindmap style must be 1-4");
     }
     let layout = layout_code(layout)?;
     let values = ensure_elements(txn, blocks_map)?;
@@ -1060,7 +1061,7 @@ pub fn create_mindmap(
 
 pub fn read_mindmap<T: ReadTxn>(txn: &T, blocks_map: &MapRef, mindmap_id: &str) -> Result<Value> {
     let Some(values) = elements_value_map(txn, blocks_map) else {
-        fail!("mindmap_not_found", "document has no surface elements");
+        fail!(MindmapNotFound, "document has no surface elements");
     };
     let tree = read_tree(txn, &values, mindmap_id)?;
     let mut ordered = Vec::new();
@@ -1089,7 +1090,7 @@ pub fn read_mindmap<T: ReadTxn>(txn: &T, blocks_map: &MapRef, mindmap_id: &str) 
 
 fn check_unlocked<T: ReadTxn>(txn: &T, tree: &Tree) -> Result<()> {
     if ydoc::get_bool(txn, &tree.map, "lockedBySelf").unwrap_or(false) {
-        fail!("mindmap_locked", "the mindmap is locked; unlock it first");
+        fail!(MindmapLocked, "the mindmap is locked; unlock it first");
     }
     Ok(())
 }
@@ -1110,7 +1111,7 @@ fn index_before(
         None => sibs.len(),
         Some(b) => match sibs.iter().position(|n| n.id == b) {
             Some(p) => p,
-            None => fail!("invalid_arguments", "{b} is not a child of {parent}"),
+            None => fail!(InvalidArguments, "{b} is not a child of {parent}"),
         },
     };
     order::key_between(
@@ -1132,7 +1133,7 @@ pub fn add_mindmap_node(
     check_unlocked(txn, &tree)?;
     if !tree.nodes.contains_key(parent) {
         fail!(
-            "node_not_found",
+            NodeNotFound,
             "{parent} is not a node of mindmap {mindmap_id}"
         );
     }
@@ -1156,14 +1157,11 @@ pub fn update_mindmap_node(
     let tree = read_tree(txn, &values, mindmap_id)?;
     check_unlocked(txn, &tree)?;
     let Some(n) = tree.nodes.get(node) else {
-        fail!(
-            "node_not_found",
-            "{node} is not a node of mindmap {mindmap_id}"
-        );
+        fail!(NodeNotFound, "{node} is not a node of mindmap {mindmap_id}");
     };
     if let Some(t) = text {
         if t.trim().is_empty() {
-            fail!("invalid_arguments", "node text must not be blank");
+            fail!(InvalidArguments, "node text must not be blank");
         }
         let el = element_map(txn, &values, node).expect("checked by read_tree");
         ydoc::set_text(txn, &el, "text", &[Delta::plain(t)]);
@@ -1187,21 +1185,18 @@ pub fn reparent_mindmap_node(
     let tree = read_tree(txn, &values, mindmap_id)?;
     check_unlocked(txn, &tree)?;
     if node == tree.root {
-        fail!("invalid_arguments", "the root node cannot be moved");
+        fail!(InvalidArguments, "the root node cannot be moved");
     }
     if !tree.nodes.contains_key(node) || !tree.nodes.contains_key(parent) {
         fail!(
-            "node_not_found",
+            NodeNotFound,
             "node or parent is not part of mindmap {mindmap_id}"
         );
     }
     let mut cur = Some(parent.to_owned());
     while let Some(c) = cur {
         if c == node {
-            fail!(
-                "invalid_arguments",
-                "cannot move a node under its own subtree"
-            );
+            fail!(InvalidArguments, "cannot move a node under its own subtree");
         }
         cur = tree.nodes[&c].parent.clone();
     }
@@ -1230,15 +1225,12 @@ pub fn delete_mindmap_node(
     check_unlocked(txn, &tree)?;
     if node == tree.root {
         fail!(
-            "invalid_arguments",
+            InvalidArguments,
             "delete the whole mindmap to remove its root"
         );
     }
     if !tree.nodes.contains_key(node) {
-        fail!(
-            "node_not_found",
-            "{node} is not a node of mindmap {mindmap_id}"
-        );
+        fail!(NodeNotFound, "{node} is not a node of mindmap {mindmap_id}");
     }
     let mut doomed = Vec::new();
     let mut stack = vec![node.to_owned()];
@@ -1277,7 +1269,7 @@ pub fn set_mindmap(
     }
     if let Some(s) = style {
         if !(1..=4).contains(&s) {
-            fail!("invalid_arguments", "mindmap style must be 1-4");
+            fail!(InvalidArguments, "mindmap style must be 1-4");
         }
         ydoc::set_any(txn, &tree.map, "style", Any::from(s));
     }

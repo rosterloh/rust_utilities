@@ -147,4 +147,23 @@ assert any(r.get("attributes",{}).get("latex")=="x^2" for r in runs), runs
 
 run_suite legacy 3988
 run_suite batch 3989
+
+# Large docs: a ~1 MiB update syncs, and a server that drops the socket fails fast.
+big_markdown() { python3 -c 'print("\n\n".join(f"Paragraph {i} with some filler text." for i in range(2000)))'; }
+PORT=3990
+MODE=batch PORT=$PORT node "$MOCK" >/tmp/affine-mock-big.log 2>&1 &
+PIDS+=("$!")
+for _ in $(seq 50); do curl -sf "http://127.0.0.1:$PORT/info" >/dev/null && break; sleep 0.1; done
+export AFFINE_BASE_URL="http://127.0.0.1:$PORT"
+big=$(jget "$(cli doc create ws1 --title Big --markdown "$(big_markdown)")" 'd["docId"]')
+expect "$(cli doc read ws1 "$big" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["blocks"]))')" 2003 "large doc"
+PORT=3991
+MODE=batch PORT=$PORT MAX_BUFFER=100000 node "$MOCK" >/tmp/affine-mock-small.log 2>&1 &
+PIDS+=("$!")
+for _ in $(seq 50); do curl -sf "http://127.0.0.1:$PORT/info" >/dev/null && break; sleep 0.1; done
+export AFFINE_BASE_URL="http://127.0.0.1:$PORT"
+start=$SECONDS
+code=$(err_code doc create ws1 --title Big --markdown "$(big_markdown)")
+[[ "$code" == sync_disconnected || "$code" == write_ack_uncertain ]] || fail "oversized push: $code"; ok
+(( SECONDS - start < 10 )) || fail "oversized push took $((SECONDS - start))s, should fail fast"; ok
 echo "e2e: $PASS checks passed"

@@ -13,7 +13,7 @@ use crate::blocks::{self, BlockEdit, BlockSpec, Placement, RichText};
 use crate::client::AffineClient;
 use crate::database;
 use crate::docs;
-use crate::error::CliError;
+use crate::error::{CliError, ErrorCode};
 use crate::fail;
 use crate::markdown;
 use crate::meta;
@@ -98,8 +98,8 @@ impl PlacementArgs {
 fn parse_json_object(raw: &str, what: &str) -> Result<JsonMap<String, Value>> {
     match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(m)) => Ok(m),
-        Ok(_) => fail!("invalid_arguments", "{what} must be a JSON object"),
-        Err(e) => fail!("invalid_arguments", "{what} is not valid JSON: {e}"),
+        Ok(_) => fail!(InvalidArguments, "{what} must be a JSON object"),
+        Err(e) => fail!(InvalidArguments, "{what} is not valid JSON: {e}"),
     }
 }
 
@@ -108,7 +108,7 @@ fn parse_assignments(items: &[String]) -> Result<JsonMap<String, Value>> {
     let mut out = JsonMap::new();
     for item in items {
         let Some((k, v)) = item.split_once('=') else {
-            fail!("invalid_arguments", "expected NAME=VALUE, got {item:?}");
+            fail!(InvalidArguments, "expected NAME=VALUE, got {item:?}");
         };
         let value = if v.is_empty() {
             Value::Null
@@ -134,7 +134,7 @@ fn specs_from(
         let parsed = markdown::parse(&md);
         if strict && parsed.lossy {
             return Err(CliError::new(
-                "markdown_lossy",
+                ErrorCode::MarkdownLossy,
                 "the Markdown uses features AFFiNE blocks cannot hold",
             )
             .guidance(parsed.warnings.join(" "))
@@ -145,7 +145,10 @@ fn specs_from(
     }
     for raw in blocks_json {
         let spec: BlockSpec = serde_json::from_str(raw).map_err(|e| {
-            CliError::new("invalid_arguments", format!("invalid --block spec: {e}"))
+            CliError::new(
+                ErrorCode::InvalidArguments,
+                format!("invalid --block spec: {e}"),
+            )
         })?;
         specs.push(spec);
     }
@@ -387,7 +390,7 @@ pub async fn handle_content(command: ContentCommand, client: &AffineClient) -> R
         }
         ContentCommand::Fidelity { workspace_id, doc_id } => in_session(client, &workspace_id, async |s| docs::fidelity(s, &doc_id).await).await,
         ContentCommand::Replace { workspace_id, doc_id, input, strict, allow_empty } => {
-            let Some(md) = input.read()? else { fail!("invalid_arguments", "pass --markdown or --markdown-file") };
+            let Some(md) = input.read()? else { fail!(InvalidArguments, "pass --markdown or --markdown-file") };
             in_session(client, &workspace_id, async |s| docs::replace_markdown(s, &doc_id, &md, strict, allow_empty).await).await
         }
         ContentCommand::Append { workspace_id, doc_id, input, blocks, placement, section, create_section, strict } => {
@@ -401,14 +404,14 @@ pub async fn handle_content(command: ContentCommand, client: &AffineClient) -> R
         ContentCommand::Rename { workspace_id, doc_id, title } => in_session(client, &workspace_id, async |s| docs::set_title(s, &doc_id, &title).await).await,
         ContentCommand::Restore { workspace_id, doc_id } => {
             in_session(client, &workspace_id, async |s| {
-                let (changed, _) = s.update_root(|root| meta::set_trash(root, &doc_id, false)).await?;
+                let (changed, _) = s.update_root(|root| meta::restore(root, &doc_id)).await?;
                 Ok(json!({ "status": if changed { "restored" } else { "already_active" }, "docId": doc_id }))
             })
             .await
         }
         ContentCommand::Delete { workspace_id, doc_id, confirm } => {
             if confirm != doc_id {
-                fail!("confirmation_mismatch", "--confirm must repeat the doc id to delete it permanently");
+                fail!(ConfirmationMismatch, "--confirm must repeat the doc id to delete it permanently");
             }
             in_session(client, &workspace_id, async |s| docs::delete(s, &doc_id).await).await
         }
@@ -461,7 +464,7 @@ pub async fn handle_content(command: ContentCommand, client: &AffineClient) -> R
             TemplateCommand::Use { workspace_id, template_doc_id, title, vars, parent } => {
                 let mut map = HashMap::new();
                 for v in vars {
-                    let Some((k, val)) = v.split_once('=') else { fail!("invalid_arguments", "expected NAME=VALUE, got {v:?}") };
+                    let Some((k, val)) = v.split_once('=') else { fail!(InvalidArguments, "expected NAME=VALUE, got {v:?}") };
                     map.insert(k.trim().to_owned(), val.to_owned());
                 }
                 in_session(client, &workspace_id, async |s| docs::instantiate(client, s, &template_doc_id, title.as_deref(), map, parent.as_deref()).await).await
@@ -526,7 +529,7 @@ pub enum BlockCommand {
         text: Option<String>,
         /// text | quote | h1..h6 for paragraphs; bulleted | numbered | todo | toggle for lists.
         #[arg(long = "type")]
-        kind: Option<String>,
+        kind: Option<blocks::BlockType>,
         #[arg(long)]
         checked: Option<bool>,
         #[arg(long)]
@@ -583,7 +586,7 @@ pub async fn handle_block(command: BlockCommand, client: &AffineClient) -> Resul
                 let txn = doc.doc.transact();
                 match blocks::snapshot(&txn, &bm, &block_id) {
                     Some(v) => Ok(v),
-                    None => fail!("block_not_found", "block {block_id} was not found"),
+                    None => fail!(BlockNotFound, "block {block_id} was not found"),
                 }
             })
             .await
@@ -608,7 +611,7 @@ pub async fn handle_block(command: BlockCommand, client: &AffineClient) -> Resul
                 let b = blocks::require_block(txn, bm, &block_id)?;
                 let fl = blocks::flavour(txn, &b);
                 if fl == "affine:page" || fl == "affine:surface" {
-                    fail!("unsupported_edit", "the {fl} block cannot be deleted");
+                    fail!(UnsupportedEdit, "the {fl} block cannot be deleted");
                 }
                 let deleted = blocks::delete_subtree(txn, bm, &block_id);
                 Ok(json!({ "status": "deleted", "deletedBlockIds": deleted }))
@@ -820,7 +823,7 @@ pub async fn handle_table(command: TableCommand, client: &AffineClient) -> Resul
                     None
                 } else {
                     Some(w.parse::<f64>().map_err(|_| {
-                        CliError::new("invalid_arguments", format!("bad width {w:?}"))
+                        CliError::new(ErrorCode::InvalidArguments, format!("bad width {w:?}"))
                     })?)
                 });
             }
@@ -990,7 +993,7 @@ pub async fn handle_database(command: DatabaseCommand, client: &AffineClient) ->
         DatabaseCommand::AddView { workspace_id, doc_id, database_id, name, kanban, group_by } => {
             page_edit(client, &workspace_id, &doc_id, |txn, bm| {
                 let db = database::require_database(txn, bm, &database_id)?;
-                Ok(json!({ "viewId": database::add_view(txn, &db, &name, kanban, group_by.as_deref())? }))
+                Ok(json!({ "viewId": database::add_view(txn, &db, &name, database::ViewMode::from_kanban(kanban), group_by.as_deref())? }))
             })
             .await
         }
@@ -1267,7 +1270,7 @@ fn outline_from_markdown(md: &str) -> Result<surface::Outline> {
         .filter_map(convert)
         .collect();
     match items.len() {
-        0 => fail!("invalid_arguments", "the Markdown has no list items"),
+        0 => fail!(InvalidArguments, "the Markdown has no list items"),
         1 => Ok(items.into_iter().next().unwrap()),
         _ => {
             let mut it = items.into_iter();
@@ -1282,7 +1285,7 @@ pub async fn handle_mindmap(command: MindmapCommand, client: &AffineClient) -> R
     match command {
         MindmapCommand::Create { workspace_id, doc_id, text, outline, markdown, layout, style, x, y } => {
             let mut root = match (&outline, &markdown) {
-                (Some(o), _) => serde_json::from_str::<surface::Outline>(o).map_err(|e| CliError::new("invalid_arguments", format!("invalid --outline: {e}")))?,
+                (Some(o), _) => serde_json::from_str::<surface::Outline>(o).map_err(|e| CliError::new(ErrorCode::InvalidArguments, format!("invalid --outline: {e}")))?,
                 (None, Some(m)) => outline_from_markdown(m)?,
                 (None, None) => surface::Outline { text: String::new(), children: vec![] },
             };
@@ -1377,8 +1380,13 @@ pub enum CollectionCommand {
 }
 
 fn parse_rules(raw: &str) -> Result<organize::Rules> {
-    serde_json::from_str(raw)
-        .map_err(|e| CliError::new("invalid_arguments", format!("invalid rules JSON: {e}")).into())
+    serde_json::from_str(raw).map_err(|e| {
+        CliError::new(
+            ErrorCode::InvalidArguments,
+            format!("invalid rules JSON: {e}"),
+        )
+        .into()
+    })
 }
 
 pub async fn handle_collection(command: CollectionCommand, client: &AffineClient) -> Result<Value> {
@@ -1407,14 +1415,14 @@ pub async fn handle_collection(command: CollectionCommand, client: &AffineClient
         }
         CollectionCommand::AddDoc { workspace_id, collection, doc_id } => {
             in_session(client, &workspace_id, async |s| {
-                let ((c, changed), _) = s.update_root(|r| organize::set_collection_doc(r, &collection, &doc_id, true)).await?;
+                let ((c, changed), _) = s.update_root(|r| organize::add_to_collection(r, &collection, &doc_id)).await?;
                 Ok(json!({ "collection": c, "changed": changed }))
             })
             .await
         }
         CollectionCommand::RemoveDoc { workspace_id, collection, doc_id } => {
             in_session(client, &workspace_id, async |s| {
-                let ((c, changed), _) = s.update_root(|r| organize::set_collection_doc(r, &collection, &doc_id, false)).await?;
+                let ((c, changed), _) = s.update_root(|r| organize::remove_from_collection(r, &collection, &doc_id)).await?;
                 Ok(json!({ "collection": c, "changed": changed }))
             })
             .await
@@ -1463,8 +1471,7 @@ pub enum FolderCommand {
     Link {
         workspace_id: String,
         folder_id: String,
-        /// doc | tag | collection
-        kind: String,
+        kind: organize::NodeKind,
         target_id: String,
     },
     /// Create nested folders from JSON: '[{"name":"Work","children":[{"name":"Robots"}]}]'.
@@ -1549,16 +1556,18 @@ pub async fn handle_folder(command: FolderCommand, client: &AffineClient) -> Res
             target_id,
         } => {
             in_session(client, &workspace_id, async |s| {
-                let target = if kind == "tag" {
-                    meta::resolve_tag(&s.load_root().await?, &target_id)?.id
-                } else if kind == "collection" {
-                    organize::find_collection(&s.load_root().await?, &target_id)?
-                        .1
-                        .id
-                } else {
-                    target_id.clone()
+                let target = match kind {
+                    organize::NodeKind::Tag => {
+                        meta::resolve_tag(&s.load_root().await?, &target_id)?.id
+                    }
+                    organize::NodeKind::Collection => {
+                        organize::find_collection(&s.load_root().await?, &target_id)?
+                            .1
+                            .id
+                    }
+                    organize::NodeKind::Doc | organize::NodeKind::Folder => target_id.clone(),
                 };
-                Ok(json!({ "nodeId": organize::add_link(s, &folder_id, &kind, &target).await? }))
+                Ok(json!({ "nodeId": organize::add_link(s, &folder_id, kind, &target).await? }))
             })
             .await
         }
@@ -1568,7 +1577,10 @@ pub async fn handle_folder(command: FolderCommand, client: &AffineClient) -> Res
             parent,
         } => {
             let folders: Vec<organize::Blueprint> = serde_json::from_str(&json).map_err(|e| {
-                CliError::new("invalid_arguments", format!("invalid blueprint JSON: {e}"))
+                CliError::new(
+                    ErrorCode::InvalidArguments,
+                    format!("invalid blueprint JSON: {e}"),
+                )
             })?;
             in_session(client, &workspace_id, async |s| Ok(json!({ "created": organize::create_blueprint(s, &folders, parent.as_deref()).await? }))).await
         }
@@ -1583,8 +1595,8 @@ pub async fn handle_folder(command: FolderCommand, client: &AffineClient) -> Res
                 if set.is_none() && !clear {
                     return Ok(json!({ "folderId": folder_id, "icon": organize::get_icon(s, &key).await? }));
                 }
-                if !organize::list_folders(s).await?.iter().any(|n| n.id == folder_id && n.kind == "folder") {
-                    fail!("folder_not_found", "no folder {folder_id}");
+                if !organize::list_folders(s).await?.iter().any(|n| n.id == folder_id && n.kind == organize::NodeKind::Folder) {
+                    fail!(FolderNotFound, "no folder {folder_id}");
                 }
                 let icon = organize::parse_icon(set.as_deref())?;
                 organize::set_icon(s, &key, icon.clone()).await?;
@@ -1604,9 +1616,8 @@ pub enum PropertyCommand {
     Create {
         workspace_id: String,
         name: String,
-        /// text | number | checkbox | date
-        #[arg(long = "type", default_value = "text")]
-        kind: String,
+        #[arg(long = "type", value_enum, default_value_t = properties::PropertyType::Text)]
+        kind: properties::PropertyType,
         #[arg(long)]
         icon: Option<String>,
     },
@@ -1649,7 +1660,7 @@ pub async fn handle_property(command: PropertyCommand, client: &AffineClient) ->
         } => {
             in_session(client, &workspace_id, async |s| {
                 Ok(json!(
-                    properties::create_definition(s, &name, &kind, icon.as_deref()).await?
+                    properties::create_definition(s, &name, kind, icon.as_deref()).await?
                 ))
             })
             .await
@@ -1872,7 +1883,7 @@ pub async fn handle_comment(command: CommentCommand, client: &AffineClient) -> R
                 .await
         }
         CommentCommand::Update { comment_id, text } => confirm_bool(
-            client
+            &client
                 .graphql(
                     queries::UPDATE_COMMENT_QUERY,
                     Some("updateComment"),
@@ -1880,10 +1891,10 @@ pub async fn handle_comment(command: CommentCommand, client: &AffineClient) -> R
                 )
                 .await?,
             "updateComment",
-            "comment_update_failed",
+            ErrorCode::CommentUpdateFailed,
         ),
         CommentCommand::Delete { comment_id } => confirm_bool(
-            client
+            &client
                 .graphql(
                     queries::DELETE_COMMENT_QUERY,
                     Some("deleteComment"),
@@ -1891,10 +1902,10 @@ pub async fn handle_comment(command: CommentCommand, client: &AffineClient) -> R
                 )
                 .await?,
             "deleteComment",
-            "comment_delete_failed",
+            ErrorCode::CommentDeleteFailed,
         ),
         CommentCommand::Resolve { comment_id } => confirm_bool(
-            client
+            &client
                 .graphql(
                     queries::RESOLVE_COMMENT_QUERY,
                     Some("resolveComment"),
@@ -1902,10 +1913,10 @@ pub async fn handle_comment(command: CommentCommand, client: &AffineClient) -> R
                 )
                 .await?,
             "resolveComment",
-            "comment_resolve_failed",
+            ErrorCode::CommentResolveFailed,
         ),
         CommentCommand::Reopen { comment_id } => confirm_bool(
-            client
+            &client
                 .graphql(
                     queries::RESOLVE_COMMENT_QUERY,
                     Some("resolveComment"),
@@ -1913,15 +1924,15 @@ pub async fn handle_comment(command: CommentCommand, client: &AffineClient) -> R
                 )
                 .await?,
             "resolveComment",
-            "comment_resolve_failed",
+            ErrorCode::CommentResolveFailed,
         ),
     }
 }
 
 /// Boolean mutations: `false` means the server did not apply the change.
-fn confirm_bool(data: Value, field: &str, code: &'static str) -> Result<Value> {
+fn confirm_bool(data: &Value, field: &str, code: ErrorCode) -> Result<Value> {
     if data[field] != true {
-        fail!(code, "AFFiNE did not confirm {field}");
+        return Err(CliError::new(code, format!("AFFiNE did not confirm {field}")).into());
     }
     Ok(json!({ "ok": true, field: true }))
 }
@@ -1967,7 +1978,7 @@ pub async fn handle_notification(
             Ok(n)
         }
         NotificationCommand::Read { notification_id } => confirm_bool(
-            client
+            &client
                 .graphql(
                     queries::READ_NOTIFICATION_QUERY,
                     Some("readNotification"),
@@ -1975,10 +1986,10 @@ pub async fn handle_notification(
                 )
                 .await?,
             "readNotification",
-            "notification_read_failed",
+            ErrorCode::NotificationReadFailed,
         ),
         NotificationCommand::ReadAll => confirm_bool(
-            client
+            &client
                 .graphql(
                     queries::READ_ALL_NOTIFICATIONS_QUERY,
                     Some("readAllNotifications"),
@@ -1986,7 +1997,7 @@ pub async fn handle_notification(
                 )
                 .await?,
             "readAllNotifications",
-            "notification_read_failed",
+            ErrorCode::NotificationReadFailed,
         ),
     }
 }
@@ -2013,7 +2024,7 @@ pub async fn handle_profile(command: ProfileCommand, client: &AffineClient) -> R
     match command {
         ProfileCommand::Update { name } => {
             if name.trim().is_empty() {
-                fail!("invalid_arguments", "name must not be empty");
+                fail!(InvalidArguments, "name must not be empty");
             }
             client
                 .graphql(
@@ -2040,7 +2051,7 @@ pub async fn handle_profile(command: ProfileCommand, client: &AffineClient) -> R
             }
             if !input.is_empty() {
                 confirm_bool(
-                    client
+                    &client
                         .graphql(
                             queries::UPDATE_SETTINGS_QUERY,
                             Some("updateSettings"),
@@ -2048,7 +2059,7 @@ pub async fn handle_profile(command: ProfileCommand, client: &AffineClient) -> R
                         )
                         .await?,
                     "updateSettings",
-                    "settings_update_failed",
+                    ErrorCode::SettingsUpdateFailed,
                 )?;
             }
             Ok(client

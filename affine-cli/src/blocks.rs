@@ -12,12 +12,14 @@
 //! (AFFiNE leaves `sys:parent` null), so parents are found by scanning children.
 //! Block shapes match AFFiNE 0.27.x (cross-checked with DAWNCR0W/affine-mcp-server).
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use yrs::{Any, Array, ArrayRef, Map, MapPrelim, MapRef, Out, ReadTxn, Transact, TransactionMut};
 
-use crate::error::CliError;
+use crate::error::{CliError, ErrorCode};
 use crate::fail;
 use crate::ydoc::{self, Delta, YDoc, order};
 
@@ -204,10 +206,7 @@ pub fn block<T: ReadTxn>(txn: &T, blocks: &MapRef, id: &str) -> Option<MapRef> {
 pub fn require_block<T: ReadTxn>(txn: &T, blocks: &MapRef, id: &str) -> Result<MapRef> {
     match block(txn, blocks, id) {
         Some(b) => Ok(b),
-        None => fail!(
-            "block_not_found",
-            "block {id} was not found in this document"
-        ),
+        None => fail!(BlockNotFound, "block {id} was not found in this document"),
     }
 }
 
@@ -281,8 +280,41 @@ pub fn callout_paragraph<T: ReadTxn>(
     })
 }
 
+/// Child id → parent id for every block, from one pass over `sys:children`.
+pub fn parent_map<T: ReadTxn>(txn: &T, blocks: &MapRef) -> HashMap<String, String> {
+    let mut parents = HashMap::new();
+    for (id, v) in blocks.iter(txn) {
+        if let Out::YMap(m) = v {
+            for child in children(txn, &m) {
+                parents.insert(child, id.to_owned());
+            }
+        }
+    }
+    parents
+}
+
+/// Snapshots of every block in document order. Linear, unlike calling [`snapshot`] per id.
+pub fn snapshot_all<T: ReadTxn>(txn: &T, blocks: &MapRef) -> Vec<Value> {
+    let parents = parent_map(txn, blocks);
+    ordered_ids(txn, blocks)
+        .into_iter()
+        .filter_map(|id| {
+            snapshot_with_parent(txn, blocks, &id, parents.get(&id).map(String::as_str))
+        })
+        .collect()
+}
+
 /// A JSON view of one block, for listing and searching.
 pub fn snapshot<T: ReadTxn>(txn: &T, blocks: &MapRef, id: &str) -> Option<Value> {
+    snapshot_with_parent(txn, blocks, id, parent_of(txn, blocks, id).as_deref())
+}
+
+fn snapshot_with_parent<T: ReadTxn>(
+    txn: &T,
+    blocks: &MapRef,
+    id: &str,
+    parent: Option<&str>,
+) -> Option<Value> {
     let b = block(txn, blocks, id)?;
     let flavour = flavour(txn, &b);
     let text_block = if flavour == "affine:callout" {
@@ -296,7 +328,7 @@ pub fn snapshot<T: ReadTxn>(txn: &T, blocks: &MapRef, id: &str) -> Option<Value>
     let mut out = json!({
         "id": id,
         "flavour": flavour,
-        "parentId": parent_of(txn, blocks, id),
+        "parentId": parent,
         "type": ydoc::get_str(txn, &b, "prop:type"),
         "text": deltas.as_ref().map(|d| ydoc::deltas_to_string(d)),
         "childIds": children(txn, &b),
@@ -381,6 +413,25 @@ pub fn detach(txn: &mut TransactionMut, blocks: &MapRef, id: &str) {
 
 /// Delete a block and its whole subtree. Returns the deleted ids.
 pub fn delete_subtree(txn: &mut TransactionMut, blocks: &MapRef, id: &str) -> Vec<String> {
+    detach(txn, blocks, id);
+    remove_subtree(txn, blocks, id)
+}
+
+/// Delete every child subtree of `parent`, emptying its children list in one step.
+/// Returns how many blocks were deleted.
+pub fn delete_children(txn: &mut TransactionMut, blocks: &MapRef, parent: &MapRef) -> usize {
+    let kids = children(txn, parent);
+    if let Some(arr) = ydoc::get_array(txn, parent, "sys:children") {
+        let len = arr.len(txn);
+        arr.remove_range(txn, 0, len);
+    }
+    kids.iter()
+        .map(|kid| remove_subtree(txn, blocks, kid).len())
+        .sum()
+}
+
+/// Remove a subtree's block maps without touching any parent's children list.
+fn remove_subtree(txn: &mut TransactionMut, blocks: &MapRef, id: &str) -> Vec<String> {
     let mut doomed = Vec::new();
     let mut stack = vec![id.to_owned()];
     while let Some(next) = stack.pop() {
@@ -389,7 +440,6 @@ pub fn delete_subtree(txn: &mut TransactionMut, blocks: &MapRef, id: &str) -> Ve
         }
         doomed.push(next);
     }
-    detach(txn, blocks, id);
     for d in &doomed {
         blocks.remove(txn, d);
     }
@@ -436,7 +486,7 @@ pub fn next_canvas_index<T: ReadTxn>(txn: &T, blocks: &MapRef) -> String {
 /// The first note under the page, creating one (with an empty paragraph) if needed.
 pub fn ensure_note(txn: &mut TransactionMut, blocks: &MapRef) -> Result<String> {
     let Some(page) = page_id(txn, blocks) else {
-        fail!("doc_malformed", "document has no affine:page block");
+        fail!(DocMalformed, "document has no affine:page block");
     };
     let page_block = require_block(txn, blocks, &page)?;
     if let Some(note) = children(txn, &page_block)
@@ -461,7 +511,7 @@ pub fn ensure_surface(txn: &mut TransactionMut, blocks: &MapRef) -> Result<Strin
         return Ok(id);
     }
     let Some(page) = page_id(txn, blocks) else {
-        fail!("doc_malformed", "document has no affine:page block");
+        fail!(DocMalformed, "document has no affine:page block");
     };
     let page_block = require_block(txn, blocks, &page)?;
     let (id, surface) = new_block(txn, blocks, "affine:surface");
@@ -516,7 +566,7 @@ pub fn set_page_title(doc: &YDoc, title: &str) -> Result<()> {
     let blocks = doc.blocks();
     let mut txn = doc.doc.transact_mut();
     let Some(page) = page_id(&txn, &blocks) else {
-        fail!("doc_malformed", "document has no affine:page block");
+        fail!(DocMalformed, "document has no affine:page block");
     };
     let page = require_block(&txn, &blocks, &page)?;
     match ydoc::get_text(&txn, &page, "prop:title") {
@@ -550,14 +600,29 @@ fn canvas_props(txn: &mut TransactionMut, b: &MapRef, index: &str, xywh: &str) {
     ydoc::set_any(txn, b, "prop:rotate", Any::from(0i64));
 }
 
-fn opt_str(value: &Option<String>) -> Any {
-    value.as_deref().map(Any::from).unwrap_or(Any::Null)
+fn opt_str(value: Option<&str>) -> Any {
+    value.map_or(Any::Null, Any::from)
 }
 
 /// Create one block (and its children). Returns the ids created, root first. The block
 /// is not attached; use [`insert`] to place it.
 pub fn create(txn: &mut TransactionMut, blocks: &MapRef, spec: &BlockSpec) -> Result<Vec<String>> {
-    let index = next_canvas_index(txn, blocks);
+    // The index scan is O(blocks); only canvas-capable blocks need it.
+    let index = if matches!(
+        spec,
+        BlockSpec::Bookmark { .. }
+            | BlockSpec::Image { .. }
+            | BlockSpec::Attachment { .. }
+            | BlockSpec::Latex { .. }
+            | BlockSpec::LinkedDoc { .. }
+            | BlockSpec::SyncedDoc { .. }
+            | BlockSpec::Embed { .. }
+            | BlockSpec::EmbedHtml { .. }
+    ) {
+        next_canvas_index(txn, blocks)
+    } else {
+        String::new()
+    };
     let mut created = Vec::new();
     match spec {
         BlockSpec::Paragraph { text } => {
@@ -565,10 +630,7 @@ pub fn create(txn: &mut TransactionMut, blocks: &MapRef, spec: &BlockSpec) -> Re
         }
         BlockSpec::Heading { level, text } => {
             if !(1..=6).contains(level) {
-                fail!(
-                    "invalid_arguments",
-                    "heading level must be 1-6, got {level}"
-                );
+                fail!(InvalidArguments, "heading level must be 1-6, got {level}");
             }
             created.push(text_block(txn, blocks, "affine:paragraph", &format!("h{level}"), text).0);
         }
@@ -634,7 +696,7 @@ pub fn create(txn: &mut TransactionMut, blocks: &MapRef, spec: &BlockSpec) -> Re
             let (id, b) = new_block(txn, blocks, "affine:bookmark");
             ydoc::set_str(txn, &b, "prop:style", "horizontal");
             ydoc::set_str(txn, &b, "prop:url", url);
-            ydoc::set_any(txn, &b, "prop:caption", opt_str(caption));
+            ydoc::set_any(txn, &b, "prop:caption", opt_str(caption.as_deref()));
             for key in [
                 "prop:description",
                 "prop:icon",
@@ -675,7 +737,7 @@ pub fn create(txn: &mut TransactionMut, blocks: &MapRef, spec: &BlockSpec) -> Re
             ydoc::set_any(txn, &b, "prop:size", Any::from(*size));
             ydoc::set_str(txn, &b, "prop:type", mime);
             ydoc::set_str(txn, &b, "prop:sourceId", source_id);
-            ydoc::set_any(txn, &b, "prop:caption", opt_str(caption));
+            ydoc::set_any(txn, &b, "prop:caption", opt_str(caption.as_deref()));
             ydoc::set_any(txn, &b, "prop:embed", Any::Bool(false));
             ydoc::set_str(txn, &b, "prop:style", "horizontalThin");
             ydoc::set_any(txn, &b, "prop:footnoteIdentifier", Any::Null);
@@ -719,7 +781,7 @@ pub fn create(txn: &mut TransactionMut, blocks: &MapRef, spec: &BlockSpec) -> Re
                 ydoc::set_str(txn, &b, "prop:style", style);
             }
             ydoc::set_str(txn, &b, "prop:url", url);
-            ydoc::set_any(txn, &b, "prop:caption", opt_str(caption));
+            ydoc::set_any(txn, &b, "prop:caption", opt_str(caption.as_deref()));
             ydoc::set_any(txn, &b, "prop:title", Any::Null);
             ydoc::set_any(txn, &b, "prop:description", Any::Null);
             match kind {
@@ -767,7 +829,10 @@ pub fn create(txn: &mut TransactionMut, blocks: &MapRef, spec: &BlockSpec) -> Re
         }
         BlockSpec::Database { title, kanban } => {
             created.push(crate::database::create_database(
-                txn, blocks, title, *kanban,
+                txn,
+                blocks,
+                title,
+                crate::database::ViewMode::from_kanban(*kanban),
             ));
         }
     }
@@ -792,7 +857,7 @@ pub fn resolve_placement(
     if let Some(reference) = placement.after.as_ref().or(placement.before.as_ref()) {
         require_block(txn, blocks, reference)?;
         let Some(parent) = parent_of(txn, blocks, reference) else {
-            fail!("invalid_placement", "block {reference} has no parent");
+            fail!(InvalidPlacement, "block {reference} has no parent");
         };
         let siblings = children(txn, &require_block(txn, blocks, &parent)?);
         let pos = siblings
@@ -828,7 +893,7 @@ pub fn insert(
     let parent_flavour = flavour(txn, &parent);
     if parent_flavour == "affine:page" || parent_flavour == "affine:surface" {
         return Err(CliError::new(
-            "invalid_placement",
+            ErrorCode::InvalidPlacement,
             format!("content blocks cannot be placed directly under {parent_flavour}"),
         )
         .guidance("Place them under a note (the default) or another content block.")
@@ -856,7 +921,7 @@ pub fn move_block(
     require_block(txn, blocks, id)?;
     if placement.after.as_deref() == Some(id) || placement.before.as_deref() == Some(id) {
         fail!(
-            "invalid_placement",
+            InvalidPlacement,
             "a block cannot be placed relative to itself"
         );
     }
@@ -870,7 +935,7 @@ pub fn move_block(
     });
     while let Some(c) = cursor {
         if c == id {
-            fail!("invalid_placement", "cannot move block {id} inside itself");
+            fail!(InvalidPlacement, "cannot move block {id} inside itself");
         }
         cursor = parent_of(txn, blocks, &c);
     }
@@ -885,12 +950,57 @@ pub fn move_block(
     Ok((parent_id, position))
 }
 
+/// `prop:type` of a paragraph or list block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockType {
+    #[serde(alias = "paragraph")]
+    #[value(alias = "paragraph")]
+    Text,
+    Quote,
+    H1,
+    H2,
+    H3,
+    H4,
+    H5,
+    H6,
+    Bulleted,
+    Numbered,
+    Todo,
+    Toggle,
+}
+
+impl BlockType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Quote => "quote",
+            Self::H1 => "h1",
+            Self::H2 => "h2",
+            Self::H3 => "h3",
+            Self::H4 => "h4",
+            Self::H5 => "h5",
+            Self::H6 => "h6",
+            Self::Bulleted => "bulleted",
+            Self::Numbered => "numbered",
+            Self::Todo => "todo",
+            Self::Toggle => "toggle",
+        }
+    }
+
+    fn flavour(self) -> &'static str {
+        match self {
+            Self::Bulleted | Self::Numbered | Self::Todo | Self::Toggle => "affine:list",
+            _ => "affine:paragraph",
+        }
+    }
+}
+
 /// Editable fields of an existing block.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct BlockEdit {
     pub text: Option<RichText>,
-    /// paragraph | quote | h1..h6 (paragraphs) or bulleted | numbered | todo | toggle (lists)
-    pub kind: Option<String>,
+    pub kind: Option<BlockType>,
     pub checked: Option<bool>,
     pub language: Option<String>,
     pub icon: Option<String>,
@@ -927,29 +1037,19 @@ pub fn edit_block(
             {
                 ydoc::set_text(txn, &target, "prop:text", &text.deltas());
             }
-            None => fail!("unsupported_edit", "{flavour} blocks have no editable text"),
+            None => fail!(UnsupportedEdit, "{flavour} blocks have no editable text"),
         }
         changed.push("text");
     }
-    if let Some(kind) = &edit.kind {
-        let valid = match flavour.as_str() {
-            "affine:paragraph" => {
-                matches!(kind.as_str(), "text" | "paragraph" | "quote")
-                    || (kind.len() == 2
-                        && kind.starts_with('h')
-                        && ('1'..='6').contains(&kind.chars().nth(1).unwrap_or('0')))
-            }
-            "affine:list" => matches!(kind.as_str(), "bulleted" | "numbered" | "todo" | "toggle"),
-            _ => false,
-        };
-        if !valid {
+    if let Some(kind) = edit.kind {
+        if kind.flavour() != flavour {
             fail!(
-                "unsupported_edit",
-                "type {kind:?} is not valid for {flavour}"
+                UnsupportedEdit,
+                "type {} is not valid for {flavour}",
+                kind.as_str()
             );
         }
-        let kind = if kind == "paragraph" { "text" } else { kind };
-        ydoc::set_str(txn, &b, "prop:type", kind);
+        ydoc::set_str(txn, &b, "prop:type", kind.as_str());
         changed.push("type");
     }
     let mut set = |key: &'static str,
@@ -959,7 +1059,7 @@ pub fn edit_block(
                    txn: &mut TransactionMut|
      -> Result<()> {
         if !allowed.contains(&flavour.as_str()) {
-            fail!("unsupported_edit", "{name} cannot be set on {flavour}");
+            fail!(UnsupportedEdit, "{name} cannot be set on {flavour}");
         }
         ydoc::set_any(txn, &b, key, value);
         changed.push(name);
@@ -1039,7 +1139,7 @@ pub fn edit_block(
         )?;
     }
     if changed.is_empty() {
-        fail!("invalid_arguments", "no block fields to change were given");
+        fail!(InvalidArguments, "no block fields to change were given");
     }
     Ok(changed)
 }
@@ -1052,9 +1152,8 @@ pub fn find<T: ReadTxn>(
     flavour_filter: Option<&str>,
 ) -> Vec<Value> {
     let needle = query.map(str::to_lowercase);
-    ordered_ids(txn, blocks)
+    snapshot_all(txn, blocks)
         .into_iter()
-        .filter_map(|id| snapshot(txn, blocks, &id))
         .filter(|s| {
             flavour_filter.is_none_or(|f| {
                 let fl = s["flavour"].as_str().unwrap_or("");
@@ -1182,6 +1281,32 @@ pub fn unlink_doc(txn: &mut TransactionMut, blocks: &MapRef, doc_id: &str) -> us
 mod tests {
     use super::*;
 
+    /// Insert, read and clear must stay linear: 5000 blocks took ~15 s when each
+    /// block rescanned the whole map.
+    #[test]
+    fn large_docs_scale_linearly() {
+        let (doc, note) = new_page_doc("Big");
+        let blocks = doc.blocks();
+        let mut txn = doc.doc.transact_mut();
+        let specs: Vec<BlockSpec> = (0..5000)
+            .map(|i| BlockSpec::Paragraph {
+                text: RichText::plain(format!("paragraph {i}")),
+            })
+            .collect();
+        let start = std::time::Instant::now();
+        let placement = Placement {
+            parent_id: Some(note.clone()),
+            ..Placement::default()
+        };
+        insert(&mut txn, &blocks, &specs, &placement).unwrap();
+        assert_eq!(snapshot_all(&txn, &blocks).len(), 5000 + 3);
+        let note_b = block(&txn, &blocks, &note).unwrap();
+        assert_eq!(delete_children(&mut txn, &blocks, &note_b), 5000);
+        assert!(children(&txn, &note_b).is_empty());
+        let took = start.elapsed();
+        assert!(took.as_secs() < 3, "5000-block round trip took {took:?}");
+    }
+
     #[test]
     fn new_page_has_editor_shape() {
         let (doc, note) = new_page_doc("Hello");
@@ -1268,7 +1393,7 @@ mod tests {
             &ids[0],
             &BlockEdit {
                 text: Some(RichText::plain("New")),
-                kind: Some("h3".into()),
+                kind: Some(BlockType::H3),
                 ..Default::default()
             },
         )

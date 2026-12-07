@@ -205,6 +205,11 @@ Failures print one JSON object to stderr and exit 1:
 
 `code` is stable; branch on it rather than the message. `write_ack_uncertain` means the
 server may have applied a write without confirming it: read the doc back before retrying.
+Codes come from AFFiNE's error name or the HTTP status: `not_found`, `doc_not_found`,
+`permission_denied`, `auth_required`, `rate_limited` and `upstream_unavailable` (both
+retryable), `graphql_error` for other GraphQL failures. `sync_disconnected` means the
+server closed the socket mid-request; a single update larger than the server's
+`maxHttpBufferSize` (100 MB by default) does this.
 
 ## Sync compatibility
 
