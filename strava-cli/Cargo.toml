@@ -1,6 +1,6 @@
 [package]
 name = "strava-cli"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Richard Osterloh <richard.osterloh@gmail.com>"]
 description = "CLI for browsing and exporting your own Strava activities"
 keywords = ["strava", "cli", "utility"]
