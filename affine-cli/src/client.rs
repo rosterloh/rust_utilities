@@ -68,6 +68,9 @@ impl AffineClient {
         let http = Client::builder()
             .user_agent(concat!("affine-cli/", env!("CARGO_PKG_VERSION")))
             .redirect(reqwest::redirect::Policy::limited(10))
+            .connect_timeout(std::time::Duration::from_secs(10))
+            // Covers upload time until response headers too, so generous for large blobs.
+            .read_timeout(std::time::Duration::from_secs(300))
             .build()
             .context("failed to build HTTP client")?;
 

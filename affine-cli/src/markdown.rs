@@ -287,7 +287,7 @@ pub fn parse(markdown: &str) -> ParseResult {
             match event {
                 Event::Text(t) => code.push_str(&t),
                 Event::End(TagEnd::CodeBlock) => {
-                    let (lang, text) = b.code.take().unwrap();
+                    let (lang, text) = b.code.take().expect("matched Some above");
                     b.push_block(BlockSpec::Code {
                         language: lang,
                         text: text.strip_suffix('\n').unwrap_or(&text).to_owned(),
@@ -301,7 +301,7 @@ pub fn parse(markdown: &str) -> ParseResult {
             match event {
                 Event::Html(t) | Event::Text(t) => html.push_str(&t),
                 Event::End(TagEnd::HtmlBlock) => {
-                    let html = b.html.take().unwrap();
+                    let html = b.html.take().expect("matched Some above");
                     b.warn("Raw HTML blocks were imported as code blocks.");
                     b.push_block(BlockSpec::Code {
                         language: Some("html".into()),

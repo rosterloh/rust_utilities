@@ -1290,21 +1290,13 @@ fn outline_from_markdown(md: &str) -> Result<surface::Outline> {
             _ => None,
         }
     }
-    let items: Vec<surface::Outline> = markdown::parse(md)
-        .blocks
-        .iter()
-        .filter_map(convert)
-        .collect();
-    match items.len() {
-        0 => fail!(InvalidArguments, "the Markdown has no list items"),
-        1 => Ok(items.into_iter().next().unwrap()),
-        _ => {
-            let mut it = items.into_iter();
-            let mut root = it.next().unwrap();
-            root.children.extend(it);
-            Ok(root)
-        }
-    }
+    let parsed = markdown::parse(md);
+    let mut it = parsed.blocks.iter().filter_map(convert);
+    let Some(mut root) = it.next() else {
+        fail!(InvalidArguments, "the Markdown has no list items");
+    };
+    root.children.extend(it);
+    Ok(root)
 }
 
 pub async fn handle_mindmap(command: MindmapCommand, client: &AffineClient) -> Result<Value> {

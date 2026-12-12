@@ -633,10 +633,10 @@ pub async fn delete(session: &mut Session, doc_id: &str) -> Result<Value> {
         .update_root(|root| Ok(meta::remove_page(root, doc_id)))
         .await?;
     let server = session.delete_doc(doc_id).await?;
-    Ok(delete_report(doc_id, registered, unlinked, server))
+    Ok(delete_report(doc_id, registered, &unlinked, &server))
 }
 
-fn delete_report(doc_id: &str, registered: bool, unlinked: Vec<String>, server: Value) -> Value {
+fn delete_report(doc_id: &str, registered: bool, unlinked: &[String], server: &Value) -> Value {
     let retained = server["verifiedAbsent"] != true;
     let mut out = json!({ "status": "deleted", "docId": doc_id, "metadataRemoved": registered, "unlinkedFrom": unlinked, "contentRetained": retained, "content": server });
     if retained {
@@ -892,8 +892,8 @@ mod tests {
         let kept = delete_report(
             "d",
             true,
-            vec![],
-            json!({ "acknowledged": true, "verifiedAbsent": false }),
+            &[],
+            &json!({ "acknowledged": true, "verifiedAbsent": false }),
         );
         assert_eq!(kept["contentRetained"], true);
         assert!(
@@ -905,8 +905,8 @@ mod tests {
         let gone = delete_report(
             "d",
             true,
-            vec![],
-            json!({ "acknowledged": true, "verifiedAbsent": true }),
+            &[],
+            &json!({ "acknowledged": true, "verifiedAbsent": true }),
         );
         assert_eq!(gone["contentRetained"], false);
         assert!(gone.get("warnings").is_none());

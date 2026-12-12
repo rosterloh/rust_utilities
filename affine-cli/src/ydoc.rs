@@ -286,6 +286,12 @@ pub mod order {
 
     /// A key strictly between `a` and `b` (either may be open-ended).
     pub fn key_between(a: Option<&str>, b: Option<&str>) -> Result<String> {
+        // Keys come from doc data; the byte indexing below assumes non-empty base62.
+        for key in [a, b].into_iter().flatten() {
+            if key.is_empty() || !key.bytes().all(|c| c.is_ascii_alphanumeric()) {
+                bail!("invalid fractional index {key:?}");
+            }
+        }
         match (a, b) {
             (None, None) => Ok("a0".to_owned()),
             (None, Some(b)) => {
@@ -344,6 +350,14 @@ pub mod order {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn rejects_malformed_keys() {
+            for bad in ["", "aé", "a-0"] {
+                assert!(key_between(Some(bad), None).is_err(), "{bad:?}");
+                assert!(key_between(None, Some(bad)).is_err(), "{bad:?}");
+            }
+        }
 
         #[test]
         fn matches_reference_sequence() {
