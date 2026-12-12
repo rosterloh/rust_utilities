@@ -11,3 +11,9 @@
 ### Added
 - `auth login` warns when `activity:read_all` was not granted, since private activities
   will then be missing.
+
+## [0.1.0] — 2026-08-02
+
+- Initial release: `auth login` (OAuth via local callback), `status`, `logout` with
+  automatic token refresh; `activity list` (`--after`/`--before`, paging, `--json`),
+  `show` and `export`.
