@@ -1,4 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use reqwest::{Client, StatusCode};
@@ -45,7 +45,12 @@ async fn check_status(resp: reqwest::Response, action: &str) -> Result<reqwest::
 impl StravaClient {
     pub fn new(config: ConfigFile, client_id: String, client_secret: String) -> Self {
         Self {
-            http: Client::new(),
+            // Client::new() panics on the same TLS init failure, so expect keeps behaviour.
+            http: Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
+                .build()
+                .expect("failed to initialise HTTP client"),
             oauth_base: OAUTH_BASE.to_string(),
             config,
             client_id,
@@ -130,10 +135,9 @@ impl StravaClient {
             .get("access_token")
             .and_then(Value::as_str)
             .map(String::from);
-        self.config.refresh_token = body
-            .get("refresh_token")
-            .and_then(Value::as_str)
-            .map(String::from);
+        if let Some(refresh) = body.get("refresh_token").and_then(Value::as_str) {
+            self.config.refresh_token = Some(refresh.to_owned());
+        }
         self.config.access_token_expires_at = body.get("expires_at").and_then(Value::as_u64);
         if self.config.access_token.is_none() {
             bail!("Strava token response missing access_token");
@@ -152,14 +156,14 @@ impl StravaClient {
         let token = self.bearer_token()?;
 
         let mut query = vec![
-            ("per_page".to_string(), per_page.to_string()),
-            ("page".to_string(), page.to_string()),
+            ("per_page", per_page.to_string()),
+            ("page", page.to_string()),
         ];
         if let Some(after) = after {
-            query.push(("after".to_string(), after.to_string()));
+            query.push(("after", after.to_string()));
         }
         if let Some(before) = before {
-            query.push(("before".to_string(), before.to_string()));
+            query.push(("before", before.to_string()));
         }
 
         let resp = self
@@ -305,6 +309,16 @@ mod tests {
         assert!(has_scope("read,activity:read_all", "activity:read_all"));
         assert!(!has_scope("read activity:read", "activity:read_all"));
         assert!(!has_scope("activity:read_all", "activity:read"));
+    }
+
+    #[test]
+    fn store_token_response_keeps_refresh_token_when_absent() {
+        let mut client = StravaClient::new(ConfigFile::default(), "id".into(), "secret".into());
+        client.config.refresh_token = Some("old".into());
+        client
+            .store_token_response(&json!({ "access_token": "abc" }))
+            .expect("should store token");
+        assert_eq!(client.config.refresh_token.as_deref(), Some("old"));
     }
 
     #[test]

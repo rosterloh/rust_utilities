@@ -40,16 +40,8 @@ impl ConfigFile {
         }
 
         let json = serde_json::to_string_pretty(self)?;
-        fs::write(path, json)
-            .with_context(|| format!("failed to write config to {}", path.display()))?;
-
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("failed to set permissions on {}", path.display()))?;
-        }
-
-        Ok(())
+        write_private(path, json.as_bytes())
+            .with_context(|| format!("failed to write config to {}", path.display()))
     }
 
     /// True if there is no access token, or it is within 60s of expiring (or already expired).
@@ -60,6 +52,21 @@ impl ConfigFile {
             (None, _) => true,
         }
     }
+}
+
+/// Writes `contents` readable by the owner only: the config holds tokens.
+fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // mode() only applies on create; tighten an existing 0644 file before writing secrets.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(contents)
 }
 
 pub fn default_config_path() -> Result<PathBuf> {
@@ -151,5 +158,18 @@ mod tests {
 
         let loaded = ConfigFile::load(&path).expect("should load default");
         assert_eq!(loaded, ConfigFile::default());
+    }
+
+    #[test]
+    fn save_is_owner_only_even_over_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join("strava-cli-test-perms.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        ConfigFile::default().save(&path).expect("should save");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

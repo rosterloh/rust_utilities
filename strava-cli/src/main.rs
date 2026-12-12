@@ -139,13 +139,14 @@ async fn main() -> Result<()> {
 
 async fn auth_login(strava: &mut StravaClient, config_path: &std::path::Path) -> Result<()> {
     let client_id = strava.config().client_id.clone().expect("set in main");
+    let state = random_state()?;
     let authorize_url = format!(
         "{AUTHORIZE_URL}?client_id={client_id}&redirect_uri={REDIRECT_URI}\
-         &response_type=code&scope=activity:read_all"
+         &response_type=code&scope=activity:read_all&state={state}"
     );
     println!("Open this URL in your browser to authorize strava-cli:\n{authorize_url}");
 
-    let code = wait_for_oauth_callback()?;
+    let code = wait_for_oauth_callback(&state)?;
     let scope = strava.exchange_code(&code).await?;
     strava.config().save(config_path)?;
 
@@ -161,9 +162,26 @@ async fn auth_login(strava: &mut StravaClient, config_path: &std::path::Path) ->
     Ok(())
 }
 
-/// Blocks on a single connection to the local redirect URI, reading `code` from the
-/// request line, then responds with a static "close this tab" page.
-fn wait_for_oauth_callback() -> Result<String> {
+/// 128-bit hex token from the OS CSPRNG for the OAuth `state` parameter.
+fn random_state() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .context("failed to read /dev/urandom")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Value of `name` in a request path's query string. No percent-decoding: Strava's codes are hex.
+fn query_param<'a>(path: &'a str, name: &str) -> Option<&'a str> {
+    path.split_once('?')?
+        .1
+        .split('&')
+        .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+}
+
+/// Blocks on a single connection to the local redirect URI, checking `state` and reading
+/// `code` from the request line, then responds with a static "close this tab" page.
+fn wait_for_oauth_callback(state: &str) -> Result<String> {
     let listener = TcpListener::bind("127.0.0.1:8080")
         .context("failed to bind local OAuth callback listener on 127.0.0.1:8080")?;
     let (mut stream, _) = listener.accept().context("failed to accept OAuth callback")?;
@@ -173,12 +191,13 @@ fn wait_for_oauth_callback() -> Result<String> {
     let request = String::from_utf8_lossy(&buf[..n]);
     let request_line = request.lines().next().unwrap_or_default();
 
-    let code = request_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|path| path.split_once("code="))
-        .map(|(_, rest)| rest.split(['&', ' ']).next().unwrap_or_default().to_string())
-        .ok_or_else(|| anyhow::anyhow!("OAuth callback did not include a code parameter"))?;
+    let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+    if query_param(path, "state") != Some(state) {
+        bail!("OAuth callback state did not match; re-run `strava-cli auth login`");
+    }
+    let code = query_param(path, "code")
+        .ok_or_else(|| anyhow::anyhow!("OAuth callback did not include a code parameter"))?
+        .to_string();
 
     let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n\
         <html><body>You can close this tab and return to the terminal.</body></html>";
@@ -332,7 +351,16 @@ async fn activity_export(
 
 #[cfg(test)]
 mod tests {
-    use super::chrono_free_parse_ymd;
+    use super::{chrono_free_parse_ymd, query_param};
+
+    #[test]
+    fn query_param_matches_whole_names() {
+        let path = "/callback?state=s1&xcode=bad&code=abc&scope=read";
+        assert_eq!(query_param(path, "code"), Some("abc"));
+        assert_eq!(query_param(path, "state"), Some("s1"));
+        assert_eq!(query_param(path, "error"), None);
+        assert_eq!(query_param("/callback", "code"), None);
+    }
 
     #[test]
     fn parses_normal_date() {
