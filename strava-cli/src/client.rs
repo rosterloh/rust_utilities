@@ -7,10 +7,11 @@ use serde_json::Value;
 use crate::config::ConfigFile;
 
 const API_BASE: &str = "https://www.strava.com/api/v3";
-const TOKEN_URL: &str = "https://www.strava.com/oauth/token";
+const OAUTH_BASE: &str = "https://www.strava.com/oauth";
 
 pub struct StravaClient {
     http: Client,
+    oauth_base: String,
     config: ConfigFile,
     client_id: String,
     client_secret: String,
@@ -21,6 +22,11 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before unix epoch")
         .as_secs()
+}
+
+/// True if `scope` is in Strava's granted list (space-delimited per docs; commas accepted too).
+pub fn has_scope(granted: &str, scope: &str) -> bool {
+    granted.split([' ', ',']).any(|s| s == scope)
 }
 
 /// Turns a non-2xx response into a helpful message, special-casing 401.
@@ -40,6 +46,7 @@ impl StravaClient {
     pub fn new(config: ConfigFile, client_id: String, client_secret: String) -> Self {
         Self {
             http: Client::new(),
+            oauth_base: OAUTH_BASE.to_string(),
             config,
             client_id,
             client_secret,
@@ -50,11 +57,11 @@ impl StravaClient {
         &self.config
     }
 
-    /// Exchanges an OAuth authorization code for tokens after `auth login`.
-    pub async fn exchange_code(&mut self, code: &str) -> Result<()> {
+    /// Exchanges an OAuth authorization code for tokens after `auth login`; returns the granted scopes.
+    pub async fn exchange_code(&mut self, code: &str) -> Result<Option<String>> {
         let resp = self
             .http
-            .post(TOKEN_URL)
+            .post(format!("{}/token", self.oauth_base))
             .form(&[
                 ("client_id", self.client_id.as_str()),
                 ("client_secret", self.client_secret.as_str()),
@@ -67,7 +74,7 @@ impl StravaClient {
         let resp = check_status(resp, "code exchange").await?;
         let body: Value = resp.json().await.context("invalid token response")?;
         self.store_token_response(&body)?;
-        Ok(())
+        Ok(body.get("scope").and_then(Value::as_str).map(String::from))
     }
 
     /// Refreshes the access token if it's missing or expired.
@@ -83,7 +90,7 @@ impl StravaClient {
 
         let resp = self
             .http
-            .post(TOKEN_URL)
+            .post(format!("{}/token", self.oauth_base))
             .form(&[
                 ("client_id", self.client_id.as_str()),
                 ("client_secret", self.client_secret.as_str()),
@@ -96,6 +103,25 @@ impl StravaClient {
         let resp = check_status(resp, "token refresh").await?;
         let body: Value = resp.json().await.context("invalid token response")?;
         self.store_token_response(&body)?;
+        Ok(())
+    }
+
+    /// Revokes `token` on Strava; revoking either token also revokes its pair.
+    pub async fn revoke_token(&self, token: &str) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/revoke", self.oauth_base))
+            .basic_auth(&self.client_id, Some(&self.client_secret))
+            .form(&[("token", token)])
+            .send()
+            .await
+            .context("failed to reach Strava revoke endpoint")?;
+        // Not check_status: a 401 here means bad client credentials, not a missing login.
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            bail!("token revoke failed: {status} {body}");
+        }
         Ok(())
     }
 
@@ -188,6 +214,97 @@ mod tests {
         assert_eq!(client.config.access_token.as_deref(), Some("abc"));
         assert_eq!(client.config.refresh_token.as_deref(), Some("def"));
         assert_eq!(client.config.access_token_expires_at, Some(1_700_000_000));
+    }
+
+    /// Serves one canned HTTP response on a random port; the handle yields the raw request.
+    fn fake_server(response: String) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/oauth", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .map_or(0, |v| v.trim().parse().unwrap());
+                    if body.len() >= len {
+                        break;
+                    }
+                }
+            }
+            stream.write_all(response.as_bytes()).unwrap();
+            String::from_utf8_lossy(&req).into_owned()
+        });
+        (base, handle)
+    }
+
+    fn client_for(base: String) -> StravaClient {
+        let mut client = StravaClient::new(ConfigFile::default(), "id".into(), "secret".into());
+        client.oauth_base = base;
+        client
+    }
+
+    #[tokio::test]
+    async fn revoke_sends_basic_auth_and_token() {
+        let (base, server) = fake_server("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n".into());
+        client_for(base)
+            .revoke_token("tok")
+            .await
+            .expect("revoke should succeed");
+        let req = server.join().unwrap();
+        assert!(req.starts_with("POST /oauth/revoke "), "{req}");
+        // base64("id:secret")
+        assert!(
+            req.lines()
+                .any(|l| l.to_ascii_lowercase().starts_with("authorization:")
+                    && l.ends_with("Basic aWQ6c2VjcmV0")),
+            "{req}"
+        );
+        assert!(req.ends_with("\r\n\r\ntoken=tok"), "{req}");
+    }
+
+    #[tokio::test]
+    async fn revoke_reports_server_error() {
+        let (base, server) =
+            fake_server("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n".into());
+        assert!(client_for(base).revoke_token("tok").await.is_err());
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn exchange_code_returns_granted_scope() {
+        let body = r#"{"access_token":"a","refresh_token":"r","expires_at":1,"scope":"read activity:read"}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (base, server) = fake_server(response);
+        let mut client = client_for(base);
+        let scope = client
+            .exchange_code("code")
+            .await
+            .expect("exchange should succeed");
+        assert_eq!(scope.as_deref(), Some("read activity:read"));
+        assert_eq!(client.config.access_token.as_deref(), Some("a"));
+        assert!(server.join().unwrap().starts_with("POST /oauth/token "));
+    }
+
+    #[test]
+    fn has_scope_matches_whole_entries() {
+        assert!(has_scope("read activity:read_all", "activity:read_all"));
+        assert!(has_scope("read,activity:read_all", "activity:read_all"));
+        assert!(!has_scope("read activity:read", "activity:read_all"));
+        assert!(!has_scope("activity:read_all", "activity:read"));
     }
 
     #[test]

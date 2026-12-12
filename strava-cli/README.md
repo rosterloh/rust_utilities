@@ -26,4 +26,7 @@ strava-cli activity export <id> [--output FILE]
 
 `DATE` is either a unix timestamp or `YYYY-MM-DD`.
 
+`auth logout` revokes the token on Strava (when client credentials are available)
+before clearing it locally. `auth login` warns if `activity:read_all` was not granted.
+
 Config (tokens) are stored at `~/.config/strava-cli/config.json`.

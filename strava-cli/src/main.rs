@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use client::StravaClient;
+use client::{StravaClient, has_scope};
 use config::{ConfigFile, default_config_path};
 
 const REDIRECT_URI: &str = "http://127.0.0.1:8080/callback";
@@ -84,14 +84,16 @@ async fn main() -> Result<()> {
     };
     let config = ConfigFile::load(&config_path)?;
 
-    // `auth status`/`auth logout` only touch the local config file, so they shouldn't
-    // require API credentials to be resolvable.
+    // `auth status`/`auth logout` must work without API credentials; logout only
+    // revokes on Strava when it has them.
     if matches!(cli.command, Command::Auth(AuthCommand::Status)) {
         auth_status(&config);
         return Ok(());
     }
     if matches!(cli.command, Command::Auth(AuthCommand::Logout)) {
-        auth_logout(&config, &config_path)?;
+        let client_id = cli.client_id.or_else(|| config.client_id.clone());
+        let client_secret = cli.client_secret.or_else(|| config.client_secret.clone());
+        auth_logout(&config, &config_path, client_id, client_secret).await?;
         return Ok(());
     }
 
@@ -144,10 +146,18 @@ async fn auth_login(strava: &mut StravaClient, config_path: &std::path::Path) ->
     println!("Open this URL in your browser to authorize strava-cli:\n{authorize_url}");
 
     let code = wait_for_oauth_callback()?;
-    strava.exchange_code(&code).await?;
+    let scope = strava.exchange_code(&code).await?;
     strava.config().save(config_path)?;
 
     println!("Logged in to Strava.");
+    if let Some(scope) = scope
+        && !has_scope(&scope, "activity:read_all")
+    {
+        eprintln!(
+            "warning: Strava granted `{scope}` without activity:read_all; private activities will be \
+             missing. Re-run `strava-cli auth login` and tick every box."
+        );
+    }
     Ok(())
 }
 
@@ -185,7 +195,33 @@ fn auth_status(config: &ConfigFile) {
     }
 }
 
-fn auth_logout(config: &ConfigFile, config_path: &std::path::Path) -> Result<()> {
+async fn auth_logout(
+    config: &ConfigFile,
+    config_path: &std::path::Path,
+    client_id: Option<String>,
+    client_secret: Option<String>,
+) -> Result<()> {
+    let token = config
+        .refresh_token
+        .clone()
+        .or_else(|| config.access_token.clone());
+    match (token, client_id, client_secret) {
+        (Some(token), Some(id), Some(secret)) => {
+            // Keep local tokens on failure so the user can retry the revoke.
+            StravaClient::new(config.clone(), id, secret)
+                .revoke_token(&token)
+                .await
+                .context(
+                    "local tokens kept; retry, or revoke at https://www.strava.com/settings/apps",
+                )?;
+        }
+        (Some(_), _, _) => eprintln!(
+            "warning: no client credentials, token not revoked on Strava; revoke it at \
+             https://www.strava.com/settings/apps"
+        ),
+        (None, _, _) => {}
+    }
+
     let mut config = config.clone();
     config.access_token = None;
     config.refresh_token = None;
@@ -222,7 +258,7 @@ fn chrono_free_parse_ymd(value: &str) -> Result<i64> {
     // Days-from-civil algorithm (Howard Hinnant), UTC midnight.
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as i64;
+    let yoe = y - era * 400;
     let mp = (month + 9) % 12;
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
@@ -257,7 +293,7 @@ async fn activity_list(
             "{:<12} {:<24} {:<10} {:<20} {:>10} {:>12}",
             activity.get("id").and_then(|v| v.as_u64()).unwrap_or_default(),
             activity.get("name").and_then(|v| v.as_str()).unwrap_or_default(),
-            activity.get("type").and_then(|v| v.as_str()).unwrap_or_default(),
+            activity.get("sport_type").and_then(|v| v.as_str()).unwrap_or_default(),
             activity.get("start_date").and_then(|v| v.as_str()).unwrap_or_default(),
             activity.get("distance").and_then(|v| v.as_f64()).unwrap_or_default(),
             activity.get("moving_time").and_then(|v| v.as_u64()).unwrap_or_default(),
